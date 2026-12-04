@@ -15,6 +15,8 @@ try {
   const compile = spawnSync(process.execPath, [
     tsc,
     "app/lib/game-review.ts",
+    "app/lib/coach-lessons.ts",
+    "app/lib/coach.ts",
     "app/lib/stockfish.ts",
     "--target", "ES2022",
     "--module", "commonjs",

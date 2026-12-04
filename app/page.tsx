@@ -3,11 +3,14 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Chess, type Square } from "chess.js";
+import { CoachPanel, type CoachPanelStatus } from "./components/CoachPanel";
+import { assessCandidateMove, completeCoachLesson, EMPTY_COACH_PROGRESS, engineExplanationService, lessonToExercise, loadCoachProgress, nextHintIndex, proposeCoachMove, reviewMoveToExercise, saveCoachProgress, type CoachCandidateMove, type CoachExercise, type CoachProgress } from "./lib/coach";
+import { COACH_LESSONS, type CoachLesson } from "./lib/coach-lessons";
 import { createPositionSequence, createReviewReport, DEFAULT_REVIEW_DEPTH, DEFAULT_REVIEW_THRESHOLDS, getInitialFen, replayToPly, type MoveClassification, type ReviewReport, type ReviewThresholds } from "./lib/game-review";
 import { StockfishUciAdapter, type EngineAnalysis, type EngineSnapshot } from "./lib/stockfish";
 
 type PromotionChoice = "q" | "r" | "b" | "n";
-type WorkspaceView = "board" | "review";
+type WorkspaceView = "board" | "review" | "coach";
 type ReviewUiStatus = "idle" | "running" | "complete" | "cancelled" | "error";
 
 const files = "abcdefgh";
@@ -72,8 +75,10 @@ function EvaluationGraph({ evaluations }: { evaluations: ReviewReport["positionE
 
 export default function HomePage() {
   const gameRef = useRef(new Chess());
+  const coachGameRef = useRef(new Chess(COACH_LESSONS[0].positionFen));
   const engineRef = useRef<StockfishUciAdapter | null>(null);
   const reviewRunIdRef = useRef(0);
+  const coachRunIdRef = useRef(0);
   const importRef = useRef<HTMLTextAreaElement>(null);
   const [, setRevision] = useState(0);
   const [selected, setSelected] = useState<Square | null>(null);
@@ -92,8 +97,27 @@ export default function HomePage() {
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewSelectedPly, setReviewSelectedPly] = useState<number | null>(null);
   const [reviewThresholds, setReviewThresholds] = useState<ReviewThresholds>({ ...DEFAULT_REVIEW_THRESHOLDS });
+  const [selectedLessonId, setSelectedLessonId] = useState(COACH_LESSONS[0].id);
+  const [coachExercise, setCoachExercise] = useState<CoachExercise | null>(lessonToExercise(COACH_LESSONS[0]));
+  const [coachCandidate, setCoachCandidate] = useState<CoachCandidateMove | null>(null);
+  const [coachCandidateAccepted, setCoachCandidateAccepted] = useState<boolean | null>(null);
+  const [coachStatus, setCoachStatus] = useState<CoachPanelStatus>("idle");
+  const [coachFeedback, setCoachFeedback] = useState<string | null>(null);
+  const [coachEngineLine, setCoachEngineLine] = useState<string | null>(null);
+  const [coachVariation, setCoachVariation] = useState<string[]>([]);
+  const [coachDemoPositions, setCoachDemoPositions] = useState<string[]>([]);
+  const [coachDemoPly, setCoachDemoPly] = useState(0);
+  const [coachExplanation, setCoachExplanation] = useState<string | null>(null);
+  const [coachSolution, setCoachSolution] = useState<string | null>(null);
+  const [coachSolutionRevealed, setCoachSolutionRevealed] = useState(false);
+  const [coachSolutionPlayed, setCoachSolutionPlayed] = useState(false);
+  const [coachHintIndex, setCoachHintIndex] = useState(-1);
+  const [coachProgress, setCoachProgress] = useState<CoachProgress>({ ...EMPTY_COACH_PROGRESS, completedLessonIds: [] });
+  const [coachProgressLoaded, setCoachProgressLoaded] = useState(false);
 
-  const game = gameRef.current;
+  const game = workspaceView === "coach"
+    ? coachDemoPositions.length ? new Chess(coachDemoPositions[coachDemoPly]) : coachGameRef.current
+    : gameRef.current;
   const fen = game.fen();
   const board = game.board();
   const history = game.history({ verbose: true });
@@ -125,9 +149,31 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("view") === "coach") setWorkspaceView("coach");
+  }, []);
+
+  useEffect(() => {
+    try {
+      setCoachProgress(loadCoachProgress(window.localStorage));
+    } catch {
+      setCoachProgress({ ...EMPTY_COACH_PROGRESS, completedLessonIds: [] });
+    }
+    setCoachProgressLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!coachProgressLoaded) return;
+    try {
+      saveCoachProgress(window.localStorage, coachProgress);
+    } catch {
+      // Progress remains available in memory when local storage is disabled or full.
+    }
+  }, [coachProgress, coachProgressLoaded]);
+
+  useEffect(() => {
     const adapter = engineRef.current;
     if (!adapter) return;
-    if (workspaceView === "review") return;
+    if (workspaceView !== "board") return;
     if (!engineEnabled) {
       adapter.stop();
       return;
@@ -158,6 +204,22 @@ export default function HomePage() {
     return `${blackMove ? `${moveNumber}... ` : `${moveNumber}. `}${san}`;
   }).join(" ") ?? "";
   const selectedReviewMove = review?.moves.find((move) => move.ply === reviewSelectedPly) ?? null;
+  const activeCoachHint = (coachExercise?.hints ?? [])[coachHintIndex];
+  const coachHintArrow = coachHintIndex >= 1
+    ? [...(coachExercise?.hints.slice(0, coachHintIndex + 1) ?? [])].reverse().find((hint) => hint.arrow)?.arrow
+    : undefined;
+  let coachSolutionArrow: { from: Square; to: Square } | undefined;
+  if (workspaceView === "coach" && coachSolutionRevealed && coachSolution && coachExercise) {
+    try {
+      const solutionMove = new Chess(coachExercise.positionFen).move(coachSolution);
+      coachSolutionArrow = { from: solutionMove.from, to: solutionMove.to };
+    } catch { /* An unavailable or malformed engine move is never drawn. */ }
+  }
+  const visualArrows = coachSolutionArrow
+    ? [coachSolutionArrow]
+    : coachHintIndex >= 1 && coachExercise?.visual.arrows?.length
+      ? coachExercise.visual.arrows as Array<{ from: Square; to: Square }>
+      : coachHintArrow ? [coachHintArrow as { from: Square; to: Square }] : [];
 
   function invalidateGameReview() {
     reviewRunIdRef.current += 1;
@@ -256,6 +318,259 @@ export default function HomePage() {
     });
   }
 
+  function resetCoachResponse() {
+    setCoachCandidate(null);
+    setCoachCandidateAccepted(null);
+    setCoachStatus("idle");
+    setCoachFeedback(null);
+    setCoachEngineLine(null);
+    setCoachVariation([]);
+    setCoachExplanation(null);
+    setCoachSolution(null);
+    setCoachSolutionRevealed(false);
+    setCoachSolutionPlayed(false);
+    setCoachHintIndex(-1);
+    setCoachDemoPositions([]);
+    setCoachDemoPly(0);
+  }
+
+  function selectCoachLesson(lesson: CoachLesson) {
+    coachRunIdRef.current += 1;
+    engineRef.current?.cancelReview();
+    setSelectedLessonId(lesson.id);
+    const exercise = lessonToExercise(lesson);
+    setCoachExercise(exercise);
+    coachGameRef.current = new Chess(exercise.positionFen);
+    resetCoachResponse();
+    setSelected(null);
+    setPromotionMove(null);
+    setWorkspaceView("coach");
+  }
+
+  function cancelCoachAnalysis() {
+    coachRunIdRef.current += 1;
+    engineRef.current?.cancelReview();
+    setCoachStatus("cancelled");
+    setCoachFeedback("Engine analysis was cancelled.");
+  }
+
+  async function submitCoachCandidate() {
+    if (!coachExercise || !coachCandidate || coachStatus === "running") return;
+    const attemptGame = new Chess(coachExercise.positionFen);
+    const played = attemptGame.move({ from: coachCandidate.from, to: coachCandidate.to, promotion: coachCandidate.promotion });
+    if (!played) {
+      setCoachStatus("error");
+      setCoachFeedback("That candidate is not legal in this position.");
+      return;
+    }
+    const runId = ++coachRunIdRef.current;
+    const withReference = Boolean(coachExercise.reviewReference);
+    const positions = withReference ? [attemptGame.fen()] : [coachExercise.positionFen, attemptGame.fen()];
+    setCoachStatus("running");
+    setCoachFeedback("Checking the candidate against Stockfish's engine line.");
+    setCoachEngineLine(null);
+    setCoachExplanation(null);
+    setCoachProgress((current) => ({ ...current, attempts: current.attempts + 1 }));
+    try {
+      const adapter = engineRef.current;
+      if (!adapter) throw new Error("The Stockfish worker is not available.");
+      const result = await adapter.reviewPositions(positions, DEFAULT_REVIEW_DEPTH, () => {});
+      if (coachRunIdRef.current !== runId) return;
+      if (result.status === "cancelled") {
+        setCoachStatus("cancelled");
+        setCoachFeedback("Engine analysis was cancelled.");
+        return;
+      }
+      if (result.status === "error") throw new Error(result.error ?? "Stockfish could not check this candidate.");
+      const base = withReference ? null : result.analyses[0];
+      const candidateAnalysis = result.analyses.at(-1) ?? null;
+      const referenceEvaluation = coachExercise.reviewReference?.evaluation ?? base?.evaluation ?? null;
+      const referenceBestUci = coachExercise.reviewReference?.bestMoveUci ?? base?.bestMove ?? null;
+      const referenceBestSan = coachExercise.reviewReference?.bestMoveSan ?? base?.bestMoveSan ?? null;
+      const referenceVariation = coachExercise.reviewReference?.variation ?? base?.variation ?? [];
+      if (!candidateAnalysis) throw new Error("Stockfish returned no evaluation for the candidate position.");
+      const assessment = assessCandidateMove({
+        candidateUci: played.lan,
+        bestMoveUci: referenceBestUci,
+        mover: played.color,
+        referenceEvaluation,
+        candidateEvaluation: candidateAnalysis.evaluation,
+      });
+      const difference = assessment.centipawnLoss === null ? "Mate score compared separately; no centipawn loss is reported." : `Centipawn loss: ${assessment.centipawnLoss} cp from the mover's perspective.`;
+      const verdict = assessment.accepted
+        ? `Stockfish accepts ${played.san} as a sound candidate. ${difference}`
+        : `Stockfish does not accept ${played.san} within the 0.40-pawn tolerance. ${difference}`;
+      const referenceLine: string = referenceVariation.length ? referenceVariation.join(" ") : referenceBestSan ?? "No principal variation returned.";
+      const candidateLine = candidateAnalysis.variation.join(" ") || "No continuation returned after the candidate.";
+      setCoachFeedback(verdict);
+      setCoachCandidateAccepted(assessment.accepted);
+      setCoachEngineLine(`Reference: ${referenceLine} · After ${played.san}: ${candidateLine}`);
+      setCoachVariation(referenceVariation);
+      setCoachExplanation(engineExplanationService.explain({
+        fen: coachExercise.positionFen,
+        bestMoveSan: referenceBestSan,
+        variation: referenceVariation,
+      }));
+      setCoachSolution(referenceBestSan);
+      setCoachSolutionRevealed(true);
+      setCoachStatus("complete");
+      if (assessment.accepted) {
+        setCoachProgress((current) => completeCoachLesson({
+          ...current,
+          successfulSolutions: current.successfulSolutions + 1,
+        }, coachExercise.lessonId));
+      }
+    } catch (error) {
+      if (coachRunIdRef.current !== runId) return;
+      setCoachStatus("error");
+      setCoachFeedback(error instanceof Error ? error.message : "The engine could not evaluate this move.");
+    }
+  }
+
+  async function revealCoachSolution() {
+    if (!coachExercise || coachStatus === "running") return;
+    if (coachExercise.reviewReference) {
+      const reference = coachExercise.reviewReference;
+      setCoachSolution(reference.bestMoveSan);
+      setCoachEngineLine(reference.variation.join(" ") || reference.bestMoveSan);
+      setCoachVariation(reference.variation);
+      setCoachExplanation(engineExplanationService.explain({
+        fen: coachExercise.positionFen,
+        bestMoveSan: reference.bestMoveSan,
+        variation: reference.variation,
+      }));
+      setCoachSolutionRevealed(true);
+      setCoachStatus("complete");
+      return;
+    }
+    const runId = ++coachRunIdRef.current;
+    setCoachStatus("running");
+    setCoachFeedback("Asking Stockfish for the top move.");
+    try {
+      const adapter = engineRef.current;
+      if (!adapter) throw new Error("The Stockfish worker is not available.");
+      const result = await adapter.reviewPositions([coachExercise.positionFen], DEFAULT_REVIEW_DEPTH, () => {});
+      if (coachRunIdRef.current !== runId) return;
+      if (result.status === "cancelled") {
+        setCoachStatus("cancelled");
+        return;
+      }
+      if (result.status === "error") throw new Error(result.error ?? "Stockfish could not reveal the solution.");
+      const engineResult = result.analyses[0];
+      if (!engineResult) throw new Error("Stockfish returned no principal variation for this position.");
+      setCoachSolution(engineResult.bestMoveSan);
+      setCoachEngineLine(engineResult.variation.join(" ") || engineResult.bestMoveSan);
+      setCoachVariation(engineResult.variation);
+      setCoachExplanation(engineExplanationService.explain({ fen: coachExercise.positionFen, bestMoveSan: engineResult.bestMoveSan, variation: engineResult.variation }));
+      setCoachFeedback("This solution is the first move in Stockfish's returned principal variation.");
+      setCoachSolutionRevealed(true);
+      setCoachStatus("complete");
+    } catch (error) {
+      if (coachRunIdRef.current !== runId) return;
+      setCoachStatus("error");
+      setCoachFeedback(error instanceof Error ? error.message : "Stockfish could not reveal the solution.");
+    }
+  }
+
+  function advanceCoachHint() {
+    if (!coachExercise || coachStatus === "running") return;
+    const nextIndex = nextHintIndex(coachHintIndex, coachExercise.hints.length);
+    if (nextIndex < 0 || nextIndex === coachHintIndex) return;
+    setCoachHintIndex(nextIndex);
+    setCoachProgress((current) => ({ ...current, hintUsage: current.hintUsage + 1 }));
+  }
+
+  function retryCoachChallenge() {
+    if (!coachExercise) return;
+    if (coachStatus === "running") cancelCoachAnalysis();
+    coachGameRef.current = new Chess(coachExercise.positionFen);
+    stopCoachDemo();
+    resetCoachResponse();
+    setSelected(null);
+    setPromotionMove(null);
+    setRevision((value) => value + 1);
+    setNotice("Challenge reset. Choose a move on the board.");
+  }
+
+  function nextCoachChallenge() {
+    const current = Math.max(0, COACH_LESSONS.findIndex((item) => item.id === selectedLessonId));
+    selectCoachLesson(COACH_LESSONS[(current + 1) % COACH_LESSONS.length]);
+  }
+
+  function replayCoachSolution() {
+    if (!coachExercise || !coachSolution) return;
+    const replay = new Chess(coachExercise.positionFen);
+    try {
+      const move = replay.move(coachSolution);
+      coachGameRef.current = replay;
+      setCoachCandidate(null);
+      setCoachCandidateAccepted(null);
+      setCoachSolutionPlayed(true);
+      setRevision((value) => value + 1);
+      setNotice(`Replayed Stockfish's verified move ${move.san}. Retry to solve the challenge again.`);
+    } catch {
+      setNotice("The returned engine move could not be replayed from this position.");
+    }
+  }
+
+  function startCoachDemo() {
+    if (!coachExercise) return;
+    const isEngineLine = coachExercise.category === "Calculation" || coachExercise.category === "Review practice";
+    const moves = isEngineLine ? coachVariation : coachExercise.visual.replayMoves ?? [];
+    if (moves.length === 0) return;
+    const demo = new Chess(isEngineLine ? coachExercise.positionFen : undefined);
+    const positions = [demo.fen()];
+    try {
+      for (const san of moves) {
+        demo.move(san);
+        positions.push(demo.fen());
+      }
+      setSelected(null);
+      setCoachDemoPositions(positions);
+      setCoachDemoPly(0);
+    } catch {
+      setNotice("This demonstration line could not be replayed legally.");
+    }
+  }
+
+  function stepCoachDemo() {
+    if (coachDemoPly + 1 >= coachDemoPositions.length) {
+      setCoachDemoPositions([]);
+      setCoachDemoPly(0);
+      return;
+    }
+    setCoachDemoPly((ply) => ply + 1);
+  }
+
+  function stopCoachDemo() {
+    setCoachDemoPositions([]);
+    setCoachDemoPly(0);
+  }
+
+  function openCoachWithExercise(exercise: CoachExercise) {
+    coachRunIdRef.current += 1;
+    engineRef.current?.cancelReview();
+    setCoachExercise(exercise);
+    coachGameRef.current = new Chess(exercise.positionFen);
+    resetCoachResponse();
+    setSelected(null);
+    setPromotionMove(null);
+    setWorkspaceView("coach");
+  }
+
+  function practiceReviewMove() {
+    if (!selectedReviewMove) return;
+    openCoachWithExercise(reviewMoveToExercise(selectedReviewMove));
+  }
+
+  function switchWorkspaceView(view: WorkspaceView) {
+    if (view !== "review" && reviewStatus === "running") cancelGameReview();
+    if (view !== "coach" && coachStatus === "running") cancelCoachAnalysis();
+    setSelected(null);
+    setPromotionMove(null);
+    setWorkspaceView(view);
+  }
+
   function refresh(message?: string) {
     setRevision((value) => value + 1);
     setSelected(null);
@@ -265,6 +580,23 @@ export default function HomePage() {
 
   function makeMove(from: Square, to: Square, promotion: PromotionChoice = "q") {
     try {
+      if (workspaceView === "coach") {
+        const move = proposeCoachMove(game.fen(), from, to, promotion);
+        if (!move) throw new Error("Illegal coach move.");
+        setCoachCandidate(move);
+        setCoachCandidateAccepted(null);
+        setCoachStatus("idle");
+        setCoachFeedback(null);
+        setCoachEngineLine(null);
+        setCoachVariation([]);
+        setCoachExplanation(null);
+        setCoachSolution(null);
+        setCoachSolutionRevealed(false);
+        setSelected(null);
+        setPromotionMove(null);
+        setNotice(`${move.san} selected. Submit it for an engine check.`);
+        return;
+      }
       const move = game.move({ from, to, promotion });
       invalidateGameReview();
       refresh(`${move.color === "w" ? "White" : "Black"} played ${move.san}.`);
@@ -275,6 +607,9 @@ export default function HomePage() {
   }
 
   function handleSquareClick(square: Square) {
+    if (workspaceView === "coach" && coachDemoPositions.length > 0) return;
+    if (workspaceView === "coach" && coachStatus === "running") return;
+    if (workspaceView === "coach" && coachSolutionPlayed) return;
     if (gameOver || promotionMove) return;
     const piece = game.get(square);
 
@@ -348,16 +683,16 @@ export default function HomePage() {
   }
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell ${workspaceView === "coach" ? "coach-mode" : ""}`}>
       <aside className="sidebar">
         <Link href="/" className="brand-lockup" aria-label="ChessLens home">
           <span className="brand-mark">♞</span>
           <span><strong>ChessLens</strong><small>PLAY · UNDERSTAND · IMPROVE</small></span>
         </Link>
         <div className="side-label">WORKSPACE</div>
-        <button className={`nav-item ${workspaceView === "board" ? "active" : ""}`} onClick={() => setWorkspaceView("board")}><span>▦</span> Analysis board</button>
-        <button className={`nav-item ${workspaceView === "review" ? "active" : ""}`} onClick={() => setWorkspaceView("review")}><span>◷</span> Game review</button>
-        <Link href="/learn" className="nav-item"><span>◈</span> Learn chess <em>NEW</em></Link>
+        <button className={`nav-item ${workspaceView === "board" ? "active" : ""}`} onClick={() => switchWorkspaceView("board")}><span>▦</span> Analysis board</button>
+        <button className={`nav-item ${workspaceView === "review" ? "active" : ""}`} onClick={() => switchWorkspaceView("review")}><span>◷</span> Game review</button>
+        <button className={`nav-item ${workspaceView === "coach" ? "active" : ""}`} onClick={() => switchWorkspaceView("coach")}><span>◈</span> Learn &amp; coach</button>
         <button className="nav-item muted-nav" onClick={() => setNotice("Puzzle training is planned for the next milestone.")}><span>◇</span> Tactical puzzles <small>SOON</small></button>
         <div className="sidebar-bottom">
           <div className="profile-orb">♙</div>
@@ -367,13 +702,13 @@ export default function HomePage() {
 
       <section className="main-area">
         <header className="topbar">
-          <div><span className="eyebrow">CHESSLENS / WORKSPACE</span><h1>{workspaceView === "review" ? "Game Review" : "Analysis board"}</h1></div>
-          <div className="topbar-right"><span className="status-dot" /> Local game <span className="version-pill">v0.3</span></div>
+          <div><span className="eyebrow">CHESSLENS / WORKSPACE</span><h1>{workspaceView === "review" ? "Game Review" : workspaceView === "coach" ? "Learn & Coach" : "Analysis board"}</h1></div>
+          <div className="topbar-right"><span className="status-dot" /> Local game <span className="version-pill">v0.4</span></div>
         </header>
 
-        <div className={`workspace-grid ${workspaceView === "review" ? "review-workspace" : ""}`}>
+        <div className={`workspace-grid ${workspaceView === "review" ? "review-workspace" : workspaceView === "coach" ? "coach-workspace" : ""}`}>
           <section className="board-column">
-            <div className="board-heading"><div><span className="eyebrow">LIVE POSITION</span><h2>{status}</h2></div><span className="turn-indicator">{game.turn() === "w" ? "WHITE" : "BLACK"}</span></div>
+            <div className="board-heading"><div><span className="eyebrow">{workspaceView === "coach" ? "COACH POSITION" : "LIVE POSITION"}</span><h2>{status}</h2></div><span className="turn-indicator">{game.turn() === "w" ? "WHITE" : "BLACK"}</span></div>
             <div className="board-frame">
               <div className="board-coordinates board-files top-files">{files.split("").map((file) => <span key={file}>{file}</span>)}</div>
               <div className="board-with-ranks">
@@ -389,20 +724,29 @@ export default function HomePage() {
                       markerEnd="url(#best-move-head)"
                     />
                   </svg>}
+                  {workspaceView === "coach" && visualArrows.length > 0 && <svg className="coach-move-arrow" viewBox="0 0 800 800" aria-hidden="true">
+                    <defs><marker id="coach-move-head" markerWidth="11" markerHeight="11" refX="8" refY="5.5" orient="auto"><path d="M0,0 L11,5.5 L0,11 Z" /></marker></defs>
+                    {visualArrows.map((arrow, index) => <line key={`${arrow.from}-${arrow.to}-${index}`} className="coach-arrow-line" x1={files.indexOf(arrow.from[0]) * 100 + 50} y1={(8 - Number(arrow.from[1])) * 100 + 50} x2={files.indexOf(arrow.to[0]) * 100 + 50} y2={(8 - Number(arrow.to[1])) * 100 + 50} markerEnd="url(#coach-move-head)" />)}
+                  </svg>}
                   {board.map((row, rowIndex) => row.map((piece, colIndex) => {
                     const square = squareName(rowIndex, colIndex);
                     const isLight = (rowIndex + colIndex) % 2 === 0;
                     const isSelected = selected === square;
                     const isLastMove = lastMove?.from === square || lastMove?.to === square;
+                    const isCandidateFrom = workspaceView === "coach" && coachCandidate?.from === square;
+                    const isCandidateTo = workspaceView === "coach" && coachCandidate?.to === square;
                     const isTarget = legalTargets.has(square);
                     const isCapture = isTarget && Boolean(piece);
+                    const hintSquares = workspaceView === "coach" ? (activeCoachHint?.squares ?? coachExercise?.visual.squares ?? []) : [];
+                    const isHintSquare = hintSquares.includes(square);
+                    const isFeedbackSquare = isCandidateFrom || isCandidateTo;
                     return (
                       <button
                         key={square}
                         type="button"
                         role="gridcell"
                         aria-label={`${square}${piece ? ` ${piece.color === "w" ? "white" : "black"} ${piece.type}` : " empty"}`}
-                        className={`square ${isLight ? "light" : "dark"} ${isSelected ? "selected" : ""} ${isLastMove ? "last-move" : ""}`}
+                        className={`square ${isLight ? "light" : "dark"} ${isSelected ? "selected" : ""} ${isLastMove ? "last-move" : ""} ${isCandidateFrom ? "candidate-from" : ""} ${isCandidateTo ? "candidate-to" : ""} ${isHintSquare ? "coach-hint-square" : ""} ${workspaceView === "coach" && isFeedbackSquare && coachCandidateAccepted === true ? "coach-success-square" : ""} ${workspaceView === "coach" && isFeedbackSquare && coachCandidateAccepted === false ? "coach-retry-square" : ""}`}
                         onClick={() => handleSquareClick(square)}
                       >
                         {piece && <span className={`piece ${piece.color === "w" ? "white-piece" : "black-piece"}`}>{pieceGlyph[`${piece.color}${piece.type}`]}</span>}
@@ -455,8 +799,8 @@ export default function HomePage() {
               </div>
             </section>
 
-            <section className="tip-card"><div className="tip-icon">✧</div><div><span className="eyebrow">BEGINNER REMINDER</span><strong>Don't memorise moves. Understand the position.</strong><p>At your current stage, spotting threats and keeping pieces safe will help more than memorising opening lines.</p><Link href="/learn">Start your first lesson <span>→</span></Link></div></section>
-            </> : <>
+            <section className="tip-card"><div className="tip-icon">✧</div><div><span className="eyebrow">BEGINNER REMINDER</span><strong>Don't memorise moves. Understand the position.</strong><p>At your current stage, spotting threats and keeping pieces safe will help more than memorising opening lines.</p><Link href="/?view=coach">Start your first lesson <span>→</span></Link></div></section>
+            </> : workspaceView === "review" ? <>
               <section className="panel review-report-panel">
                 <div className="panel-title"><div><span className="eyebrow">FULL GAME REVIEW</span><h3>Move-by-move report</h3></div><span className={`engine-state ${reviewStatus === "running" ? "analyzing" : reviewStatus === "error" ? "error" : "ready"}`}><span />{reviewStatus === "running" ? "Analyzing" : reviewStatus === "complete" ? "Complete" : reviewStatus === "error" ? "Unavailable" : reviewStatus === "cancelled" ? "Cancelled" : "Ready"}</span></div>
                 <div className="review-actions">
@@ -489,12 +833,39 @@ export default function HomePage() {
                   <div className="review-detail-grid"><div><span>Played move</span><strong>{selectedReviewMove.san}</strong></div><div><span>Engine best move</span><strong>{selectedReviewMove.bestMoveSan ?? "Unavailable"}</strong></div><div><span>Centipawn loss</span><strong>{selectedReviewMove.centipawnLoss === null ? "Not calculated" : `${selectedReviewMove.centipawnLoss} cp`}</strong></div><div><span>Evaluation before</span><strong>{reviewEvaluationText(selectedReviewMove.beforeEvaluation)}</strong></div><div><span>Evaluation after</span><strong>{reviewEvaluationText(selectedReviewMove.afterEvaluation)}</strong></div></div>
                   <div className="review-pv-line"><span>Engine principal variation</span><p>{selectedReviewMove.variation.join(" ") || "No principal variation returned."}</p></div>
                   <div className="review-explanation"><span>Engine data</span><p>{selectedReviewMove.mateNote ?? (selectedReviewMove.bestMoveSan === selectedReviewMove.san ? `The played move matches the first move in Stockfish's principal variation (${selectedReviewMove.variation.join(" ") || selectedReviewMove.bestMoveSan}).` : selectedReviewMove.centipawnLoss === null ? "The engine did not return comparable centipawn scores for both positions; no centipawn loss is reported." : `The engine's principal variation starts ${selectedReviewMove.bestMoveSan ?? "without a parsed move"}. The report records ${selectedReviewMove.centipawnLoss} cp loss from the mover's perspective.`)}</p></div>
+                  {(selectedReviewMove.classification === "Mistake" || selectedReviewMove.classification === "Blunder") && <button className="action-button review-practice-action" onClick={practiceReviewMove}>Practice a better move</button>}
                 </div> : <div className="review-empty">Select a reviewed move to restore its board position and inspect the engine data.</div>}
               </section>
-            </>}
+            </> : <CoachPanel
+              exercise={coachExercise}
+              selectedLessonId={selectedLessonId}
+              progress={coachProgress}
+              hintIndex={coachHintIndex}
+              status={coachStatus}
+              candidateSan={coachCandidate?.san ?? null}
+              feedback={coachFeedback}
+              engineLine={coachEngineLine}
+              explanation={coachExplanation}
+              solution={coachSolution}
+              solutionRevealed={coachSolutionRevealed}
+              candidateAccepted={coachCandidateAccepted}
+              demoPly={coachDemoPly}
+              demoTotal={Math.max(0, coachDemoPositions.length - 1)}
+              onSelectLesson={selectCoachLesson}
+              onSubmit={submitCoachCandidate}
+              onReveal={revealCoachSolution}
+              onNextHint={advanceCoachHint}
+              onCancel={cancelCoachAnalysis}
+              onRetry={retryCoachChallenge}
+              onNext={nextCoachChallenge}
+              onReplay={replayCoachSolution}
+              onStartDemo={startCoachDemo}
+              onStepDemo={stepCoachDemo}
+              onStopDemo={stopCoachDemo}
+            />}
           </aside>
         </div>
-        <footer className="footer-line"><span>CHESSLENS · BUILT TO HELP YOU THINK</span><span>Milestone 03 / Full game review</span></footer>
+        <footer className="footer-line"><span>CHESSLENS · BUILT TO HELP YOU THINK</span><span>Milestone 04 / Interactive chess coach</span></footer>
       </section>
     </main>
   );

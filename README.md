@@ -1,6 +1,6 @@
-# ChessLens v0.3 — Full game review
+# ChessLens v0.4 — Interactive chess coach
 
-ChessLens is an analysis-first chess platform with a teaching system built into its product direction. v0.3 adds a sequential full-game review to the Stockfish analysis board while preserving board, PGN and lesson features.
+ChessLens is an analysis-first chess platform with a teaching system built into its product direction. v0.4 adds beginner lessons with engine-checked candidate moves, hints, local progress and review-to-practice exercises.
 
 ## Included
 
@@ -15,6 +15,10 @@ ChessLens is an analysis-first chess platform with a teaching system built into 
 - Browser-based Stockfish evaluation, principal variation and best-move arrow.
 - Full-game review with an evaluation graph, move classifications and clickable position history.
 - White-perspective centipawn loss, separate mate-score handling, progress and cancellation.
+- Six beginner lesson categories: Fundamentals, Tactics, Calculation, Opening Principles, Strategy and Endgames.
+- Interactive candidate move checks, progressive hints and engine-sourced solution lines.
+- Mistake and blunder positions can be practiced from their original pre-move positions.
+- Lesson attempts, successful solutions, completions and hint usage persist in browser local storage.
 
 ## Requirements
 
@@ -46,7 +50,11 @@ app/
   globals.css        App and board styling
   layout.tsx         Root layout and metadata
   page.tsx           Interactive analysis board
-  learn/page.tsx     First beginner lesson
+  components/        Reusable coach panel
+  lib/               Engine, game review, lesson and progress logic
+  learn/page.tsx     Beginner lesson introduction
+tests/
+  game-review.test.mjs
 package.json
 README.md
 ```
@@ -56,6 +64,9 @@ README.md
 - `chess.js` is the rules authority. The UI does not implement chess movement rules itself.
 - The game is kept in a `Chess` instance; undo, PGN replay and imports use the library's state-aware operations.
 - Stockfish.js 19.0.1 lite single-threaded WASM runs in a browser Worker through a reusable TypeScript UCI adapter. Current-position analysis, White-perspective evaluation, SAN principal variations, a best-move arrow and engine controls are included.
+- Live board analysis, game review and coach checks share one adapter and serialize searches through the same worker.
+- Lesson setup sequences and positions are validated by `chess.js`; candidate move acceptance compares the played continuation with the engine reference.
+- The default coach explanation provider describes only facts derived from a legal first move and the returned principal variation. An explanation-service interface is available for a future AI provider, but v0.4 requires no API key.
 - Teaching explanations must be grounded in engine variations or curated lesson content. The language model should not invent legal moves or evaluations.
 - Local analysis does not require a database, sign-in, or API key.
 
@@ -63,8 +74,8 @@ README.md
 
 1. **v0.1 — Board foundation (this build):** legal chessboard, move history, PGN, beginner lesson.
 2. **v0.2 — Engine analysis:** Stockfish WebAssembly in a Web Worker, evaluation, principal variation and best-move arrows.
-3. **v0.3 — Game review (this build):** review every recorded move with engine comparisons and inspect each classification against returned analysis.
-4. **v0.4 — Teaching mode:** guided questions, hints, tactical themes and beginner curriculum.
+3. **v0.3 — Game review:** review every recorded move with engine comparisons and inspect each classification against returned analysis.
+4. **v0.4 — Interactive chess coach (this build):** beginner lessons, engine-checked candidate moves, hints, progress and review-to-practice.
 5. **v0.5 — Personal progress:** recurring mistake patterns, training recommendations and saved games.
 6. **Later:** accounts, cloud storage, opening explorer, puzzle generator and multiplayer.
 
@@ -80,6 +91,9 @@ Review uses the centipawn loss from a move's mover perspective. The default, edi
 
 - PGN loading works for a single game and uses the parser defaults from `chess.js`.
 - Live analysis uses depth 16; full-game review defaults to depth 8 and evaluates each recorded position sequentially to limit laptop load.
+- Coach move checks also use depth 8. Other legal moves within 40 cp of the engine reference are accepted; this fixed tolerance is a lightweight heuristic, not a guarantee of strategic equivalence. Mate scores are compared by outcome and never converted to cp.
+- Lessons are curated starter exercises, one per category. Local progress is stored only in this browser and does not sync across devices.
+- Coach explanations describe the verified engine line and its legal move facts; they do not provide free-form strategic narration in this release.
 - The move labels are engine heuristics, not a measure of player intent or the difficulty of finding a move.
-- There is no persistent storage yet. Refreshing the page starts a fresh game.
+- Games and review reports are not persisted. Refreshing the page starts a fresh game, while coach counters remain local.
 - This is a starter milestone, not a finished Chess.com replacement.
