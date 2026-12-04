@@ -1,0 +1,30 @@
+{
+  "name": "chesslens",
+  "version": "0.3.0",
+  "private": true,
+  "description": "A chess analysis and learning platform built one milestone at a time.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "node scripts/run-tests.mjs",
+    "typecheck": "tsc --noEmit",
+    "copy:engine": "node scripts/copy-stockfish.mjs"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "next": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "stockfish": "19.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  }
+}
