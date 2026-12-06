@@ -7,3 +7,4 @@ coverage/
 !.env.example
 *.log
 *.tsbuildinfo
+public/engine/stockfish-19-single.wasm

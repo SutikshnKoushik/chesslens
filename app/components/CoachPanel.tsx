@@ -1,5 +1,9 @@
+"use client";
+
+import { useState } from "react";
 import type { CoachExercise, CoachProgress } from "../lib/coach";
 import { COACH_LESSONS, LESSON_CATEGORIES, type CoachLesson } from "../lib/coach-lessons";
+import { WorkspaceTabPanel, WorkspaceTabs } from "./WorkspaceTabs";
 
 export type CoachPanelStatus = "idle" | "running" | "complete" | "cancelled" | "error";
 
@@ -32,6 +36,7 @@ type CoachPanelProps = {
 };
 
 export function CoachPanel(props: CoachPanelProps) {
+  const [activeTab, setActiveTab] = useState<"learn" | "demonstration" | "practice" | "why" | "progress">("learn");
   const { exercise, selectedLessonId, progress, hintIndex, status, candidateSan, candidateAccepted, feedback,
     engineLine, explanation, solution, solutionRevealed, demoPly, demoTotal, onSelectLesson, onSubmit, onReveal, onNextHint,
     onCancel, onRetry, onNext, onReplay, onStartDemo, onStepDemo, onStopDemo } = props;
@@ -44,8 +49,10 @@ export function CoachPanel(props: CoachPanelProps) {
     ? Boolean(engineLine)
     : Boolean(exercise?.visual.replayMoves?.length ?? lesson.visual.replayMoves?.length);
 
-  return <>
-    <section className="panel coach-path-panel">
+  return <div className="coach-workspace-tabs">
+    <WorkspaceTabs id="learn-workspace" label="Learn and coach workspace" value={activeTab} onChange={setActiveTab} tabs={[{ id: "learn", label: "Learn" }, { id: "demonstration", label: "Demonstration" }, { id: "practice", label: "Practice" }, { id: "why", label: "Why?" }, { id: "progress", label: "Progress" }]} />
+    <WorkspaceTabPanel id="learn-workspace" tabId={activeTab}>
+    {activeTab === "learn" && <section className="panel coach-path-panel">
       <div className="panel-title"><div><span className="eyebrow">LEARN / BEGINNER PATH</span><h3>Choose a challenge</h3></div><span className="live-chip">{completedCount}/{COACH_LESSONS.length} DONE</span></div>
       <div className="coach-progress-summary"><div><strong>{completedCount}</strong><span>completed</span></div><div><strong>{progress.attempts}</strong><span>attempts</span></div><div><strong>{progress.successfulSolutions}</strong><span>solved</span></div><div><strong>{progress.hintUsage}</strong><span>hints</span></div></div>
       <div className="coach-category-list">
@@ -59,9 +66,9 @@ export function CoachPanel(props: CoachPanelProps) {
           </button>;
         })}
       </div>
-    </section>
+    </section>}
 
-    <section className="panel coach-exercise-panel">
+    {activeTab === "practice" && <section className="panel coach-exercise-panel">
       <div className="panel-title"><div><span className="eyebrow">{exercise?.category ?? lesson.category} · CHALLENGE</span><h3>{title}</h3></div>{exercise?.category === "Review practice" && <span className="review-practice-chip">FROM REVIEW</span>}</div>
       <div className="coach-exercise-content">
         <div className="coach-mission"><span>MISSION</span><strong>{exercise?.mission ?? lesson.mission}</strong></div>
@@ -84,6 +91,10 @@ export function CoachPanel(props: CoachPanelProps) {
           {(candidateAccepted || solutionRevealed) && <button className="coach-secondary-action" onClick={onNext}>Next challenge</button>}
         </div>
       </div>
-    </section>
-  </>;
+    </section>}
+    {activeTab === "demonstration" && <section className="panel coach-exercise-panel"><div className="panel-title"><div><span className="eyebrow">{lesson.category} · VISUAL DEMONSTRATION</span><h3>{lesson.title}</h3></div></div><div className="coach-exercise-content"><div className="coach-mission"><span>OBJECTIVE</span><strong>{lesson.mission}</strong></div><p className="coach-lesson-explanation">Follow the marked squares and arrows on the board. Moves are replayed from the validated lesson line.</p>{canReplayDemo ? <div className="coach-demo-controls"><span>{demoTotal > 0 ? `DEMO · STEP ${demoPly}/${demoTotal}` : "BOARD DEMO"}</span>{demoTotal > 0 ? <><button className="coach-secondary-action" onClick={onStepDemo}>Next step</button><button className="coach-secondary-action" onClick={onStopDemo}>Close demo</button></> : <button className="coach-secondary-action" onClick={onStartDemo}>Replay line step by step</button>}</div> : <p className="review-empty">No verified replay line is available for this exercise.</p>}</div></section>}
+    {activeTab === "why" && <section className="panel coach-exercise-panel"><div className="panel-title"><div><span className="eyebrow">VERIFIED LESSON FACTS</span><h3>{title}</h3></div></div><div className="coach-exercise-content"><div className="coach-question"><span>THE IDEA</span><strong>{exercise?.explanation ?? lesson.explanation}</strong></div>{explanation && <div className="coach-feedback"><strong>Engine check</strong><p>{explanation}</p>{engineLine && <small>PV · {engineLine}</small>}</div>}</div></section>}
+    {activeTab === "progress" && <section className="panel coach-path-panel"><div className="panel-title"><div><span className="eyebrow">LOCAL LEARNING RECORD</span><h3>Your progress</h3></div><span className="live-chip">{completedCount}/{COACH_LESSONS.length} DONE</span></div><div className="coach-progress-summary"><div><strong>{completedCount}</strong><span>completed lessons</span></div><div><strong>{progress.attempts}</strong><span>attempts</span></div><div><strong>{progress.successfulSolutions}</strong><span>successful solutions</span></div><div><strong>{progress.hintUsage}</strong><span>hints used</span></div></div><div className="coach-category-list">{COACH_LESSONS.map((item) => <div className="coach-category" key={item.id}><span className="coach-category-marker">{progress.completedLessonIds.includes(item.id) ? "✓" : "—"}</span><span><strong>{item.category}</strong><small>{item.title}</small></span></div>)}</div></section>}
+    </WorkspaceTabPanel>
+  </div>;
 }

@@ -93,6 +93,14 @@ Review uses the centipawn loss from a move's mover perspective. The default, edi
 
 Game Highlights includes an original ChessLens accuracy estimate: each move with comparable centipawn scores earns 100/90/70/40/0 points for Best/Good/Inaccuracy/Mistake/Blunder, and the report shows their rounded average plus the number of included moves. Mate-only and unscored positions are excluded. This is a transparent category-weighted summary, not a Stockfish metric and not a reproduction of another site's scoring formula. Game Review defaults to depth 8 for modest hardware; the Highlights view allows depth 6, 8, 10, or 12 and searches positions sequentially through the shared worker.
 
+## Engine profiles and two-pass review
+
+Quick is the default and uses Stockfish 19 Lite Single. Balanced uses the same lite engine with a larger node budget. Deep loads Stockfish 19 Full Single only when selected; its default scan budget is 400 ms per position. The Pass A budget is configurable, and Pass B uses a profile multiplier on suspicious moves and selected critical positions. Pass B searches the root for the best move, forces the actual played UCI move from that same root with `searchmoves`, and searches the resulting position for the opponent's best response. The shared worker serializes all searches; MultiPV is 1 for primary analysis and alternatives are searched on demand.
+
+The interface includes a 1.2-second benchmark action that reports nodes/s from the current browser and selected profile. No benchmark figure is assumed or claimed by the project. Results vary by browser, CPU, power mode and thermal conditions. Full Single's approximately 95 MB WASM file is generated locally from the exact `stockfish@19.0.1` package by `npm run copy:engine`; the generated binary is ignored by Git. No cross-origin isolation is required. Stockfish remains GPL-3.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Review labels remain heuristic and depend on search budget and engine version. Mate outcomes are compared separately from centipawns. UCI principal variations are replayed and truncated at the first illegal move using `chess.js`. Training records now have a reusable local data shape for the source game and position, mistake category, candidate solution, attempts, hint usage and review date; this milestone does not schedule or personalize training.
+
 ## Known limitations
 
 - PGN loading works for a single game and uses the parser defaults from `chess.js`.

@@ -18,6 +18,9 @@ import {
   calculateCentipawnLoss,
   classifyCentipawnLoss,
   classifyMateTransition,
+  classifyCriticalOutcome,
+  applyCriticalMoveAnalyses,
+  findCriticalReviewMovePlies,
   createReviewReport,
   createPositionSequence,
   replayToPly,
@@ -27,6 +30,8 @@ import { StockfishUciAdapter, normalizeUciEvaluation } from "../.test-build/stoc
 import { buildVerifiedReviewLine, calculateChessLensAccuracy, clampReviewPly, createImportedGameContext, filterReviewMoves, getPlaybackAction, getReviewKeyMoments, getSideMoveStatistics, nextReviewPly, scheduleReviewPlaybackStep, setImportedPlayerSide } from "../.test-build/review-controls.js";
 import { generateReviewExplanation, generateReviewNarration } from "../.test-build/review-narration.js";
 import { deduplicateSpeechVoices, getSpeechSynthesisPort, getSpeechVoiceKey, ReviewSpeechController } from "../.test-build/review-speech.js";
+import { REVIEW_PROFILES, resolveSearchBudget, toGoCommand } from "../.test-build/analysis-profiles.js";
+import { createMistakeTrainingRecord } from "../.test-build/training-data.js";
 
 afterEach(() => {
   delete globalThis.Worker;
@@ -90,6 +95,50 @@ test("creates a complete count report from position scores and the engine princi
   assert.equal(report.positionEvaluations.length, 3);
 });
 
+test("critical outcomes compare a forced played move with the best move from the mover's perspective", () => {
+  assert.deepEqual(classifyCriticalOutcome({ bestEvaluation: { kind: "cp", value: 140 }, playedEvaluation: { kind: "cp", value: 20 }, bestMoveMatchesPlayed: false, mover: "w" }), { classification: "Mistake", centipawnLoss: 120, mateNote: null });
+  assert.deepEqual(classifyCriticalOutcome({ bestEvaluation: { kind: "cp", value: -40 }, playedEvaluation: { kind: "cp", value: 90 }, bestMoveMatchesPlayed: false, mover: "b" }), { classification: "Mistake", centipawnLoss: 130, mateNote: null });
+  assert.equal(classifyCriticalOutcome({ bestEvaluation: { kind: "mate", value: 3 }, playedEvaluation: { kind: "mate", value: -2 }, bestMoveMatchesPlayed: false, mover: "w" }).classification, "Blunder");
+});
+
+test("critical move analysis replaces provisional labels and identifies suspicious or tactical plies", () => {
+  const initial = new Chess();
+  const history = [initial.move("e4")];
+  const position = createPositionSequence(history, new Chess().fen());
+  const report = createReviewReport({ sourcePgn: "1. e4", initialFen: new Chess().fen(), history, analyses: [
+    { evaluation: { kind: "cp", value: 0 }, bestMove: "d2d4", bestMoveSan: "d4", variation: ["d4"] },
+    { evaluation: { kind: "cp", value: 0 }, bestMove: "e7e5", bestMoveSan: "e5", variation: ["e5"] },
+  ], depth: 8 });
+  assert.deepEqual(findCriticalReviewMovePlies(history, report), []);
+  const enriched = applyCriticalMoveAnalyses(report, { 1: { bestEvaluation: { kind: "cp", value: 80 }, bestMoveUci: "d2d4", bestMoveSan: "d4", bestVariation: ["d4", "d5"], playedEvaluation: { kind: "cp", value: -130 }, playedVariation: ["e4", "e5"], opponentEvaluation: { kind: "cp", value: -130 }, opponentBestMoveSan: "e5", opponentVariation: ["e5"], bestNodes: 1000, bestTimeMs: 8, centipawnLoss: 210, classification: "Blunder", mateNote: null } });
+  assert.equal(enriched.moves[0].classification, "Blunder");
+  assert.equal(enriched.counts.Blunder, 1);
+  assert.equal(enriched.moves[0].deepAnalysis.bestMoveSan, "d4");
+  assert.equal(position.length, 2);
+});
+
+test("review profiles keep Lite as Quick, reserve Full for Deep, and expose adjustable node/time budgets", () => {
+  assert.equal(REVIEW_PROFILES[0].engine, "lite");
+  assert.equal(REVIEW_PROFILES.find((profile) => profile.id === "deep").engine, "full");
+  const quick = resolveSearchBudget(REVIEW_PROFILES[0], 50_000);
+  assert.equal(toGoCommand(quick.scan), "go nodes 50000");
+  assert.equal(quick.critical.value, 125_000);
+  const deep = resolveSearchBudget(REVIEW_PROFILES.find((profile) => profile.id === "deep"), 700);
+  assert.equal(toGoCommand(deep.scan), "go movetime 700");
+  assert.equal(deep.critical.value, 3500);
+});
+
+test("training record foundation preserves source, solution, attempts, hints and review schedule", () => {
+  const move = { ply: 6, classification: "Blunder", beforeFen: new Chess().fen(), bestMoveUci: "d2d4", bestMoveSan: "d4", san: "h4" };
+  const record = createMistakeTrainingRecord(move, "game-123", new Date("2026-01-02T03:04:05.000Z"));
+  assert.equal(record.sourceGameId, "game-123");
+  assert.equal(record.positionFen, move.beforeFen);
+  assert.equal(record.solutionMoveUci, "d2d4");
+  assert.equal(record.attempts, 0);
+  assert.equal(record.hintUsage, 0);
+  assert.equal(record.reviewDueAt, "2026-01-02T03:04:05.000Z");
+});
+
 test("marks an actual checkmate separately and does not calculate ordinary centipawn loss", () => {
   const game = new Chess();
   for (const san of ["f3", "e5", "g4", "Qh4#"]) game.move(san);
@@ -112,12 +161,13 @@ test("marks an actual checkmate separately and does not calculate ordinary centi
 
 class MockWorker {
   static instance;
+  static instances = [];
   sent = [];
   terminated = false;
   onmessage = null;
   onerror = null;
   onmessageerror = null;
-  constructor() { MockWorker.instance = this; }
+  constructor(url) { this.url = url; MockWorker.instance = this; MockWorker.instances.push(this); }
   postMessage(message) { this.sent.push(message); }
   terminate() { this.terminated = true; }
   send(data) { this.onmessage?.({ data }); }
@@ -157,6 +207,108 @@ test("reviews positions sequentially, cancels safely, and terminates its worker 
   assert.equal(worker.sent.filter((message) => message.startsWith("position fen ")).length, 3);
   adapter.dispose();
   assert.equal(worker.terminated, true);
+});
+
+test("engine profile switching is lazy, reports Full download progress and cancels a loading review", async () => {
+  globalThis.Worker = MockWorker;
+  globalThis.window = { setTimeout, clearTimeout };
+  MockWorker.instances = [];
+  const snapshots = [];
+  const adapter = new StockfishUciAdapter((snapshot) => snapshots.push(snapshot));
+  adapter.start();
+  const lite = MockWorker.instance;
+  assert.equal(lite.url, "/engine/stockfish-19-lite-single.js");
+  assert.equal(MockWorker.instances.length, 1);
+  adapter.start("full");
+  const full = MockWorker.instance;
+  assert.equal(lite.terminated, true);
+  assert.equal(full.url, "/engine/stockfish-19-single.js");
+  const progressMessage = full.sent.find((message) => typeof message === "object" && message.progressPort);
+  const progressReported = new Promise((resolve) => {
+    const timeout = setTimeout(() => resolve(null), 1000);
+    const poll = () => {
+      const latest = snapshots.at(-1)?.loadingProgress;
+      if (latest === 0.6) { clearTimeout(timeout); resolve(latest); }
+      else setTimeout(poll, 5);
+    };
+    poll();
+  });
+  progressMessage.progressPort.postMessage({ percent: 0.6 });
+  assert.equal(await progressReported, 0.6);
+  const pending = adapter.reviewSequence([{ fen: new Chess().fen(), goCommand: "go movetime 300" }], () => {});
+  adapter.cancelReview();
+  assert.equal((await pending).status, "cancelled");
+  assert.equal(full.terminated, true);
+  adapter.dispose();
+});
+
+test("serialized search requests support forced played moves and preserve score perspective and mate", async () => {
+  globalThis.Worker = MockWorker;
+  globalThis.window = { setTimeout, clearTimeout };
+  const adapter = new StockfishUciAdapter(() => {});
+  adapter.start("lite");
+  const worker = MockWorker.instance;
+  worker.send("uciok");
+  worker.send("readyok");
+  const root = new Chess();
+  const afterE4 = new Chess(); afterE4.move("e4");
+  const run = adapter.reviewSequence([
+    { fen: root.fen(), goCommand: "go nodes 50000 searchmoves e2e4" },
+    { fen: afterE4.fen(), goCommand: "go nodes 50000" },
+  ], () => {});
+  assert.ok(worker.sent.includes("go nodes 50000 searchmoves e2e4"));
+  worker.send("info depth 8 score cp 75 nodes 1200 time 10 pv e2e4 e7e5 g1f3");
+  worker.send("bestmove e2e4 ponder e7e5");
+  assert.ok(worker.sent.includes(`position fen ${afterE4.fen()}`));
+  worker.send("info depth 9 score mate -3 nodes 1800 time 15 pv b8c6 g1f3");
+  worker.send("bestmove b8c6 ponder g1f3");
+  const result = await run;
+  assert.equal(result.status, "complete");
+  assert.deepEqual(result.analyses[0].variation, ["e4", "e5", "Nf3"]);
+  assert.equal(result.analyses[0].bestMove, "e2e4");
+  assert.deepEqual(result.analyses[0].evaluation, { kind: "cp", value: 75 });
+  assert.deepEqual(result.analyses[1].evaluation, { kind: "mate", value: 3 });
+  assert.equal(result.analyses[0].nodes, 1200);
+  assert.equal(result.analyses[0].timeMs, 10);
+  adapter.dispose();
+});
+
+test("UCI principal variations validate castling, en passant and promotion with chess.js SAN", async () => {
+  globalThis.Worker = MockWorker;
+  globalThis.window = { setTimeout, clearTimeout };
+  const adapter = new StockfishUciAdapter(() => {});
+  adapter.start("lite");
+  const worker = MockWorker.instance;
+  worker.send("uciok"); worker.send("readyok");
+  const positions = [
+    { fen: "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", goCommand: "go nodes 1000" },
+    { fen: "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", goCommand: "go nodes 1000" },
+    { fen: "4k3/P7/8/8/8/8/8/4K3 w - - 0 1", goCommand: "go nodes 1000" },
+  ];
+  const resultPromise = adapter.reviewSequence(positions, () => {});
+  worker.send("info depth 8 score cp 0 nodes 10 time 1 pv e1g1 e8g8"); worker.send("bestmove e1g1 ponder e8g8");
+  worker.send("info depth 8 score cp 0 nodes 10 time 1 pv e5d6 e8f7"); worker.send("bestmove e5d6 ponder e8f7");
+  worker.send("info depth 8 score cp 0 nodes 10 time 1 pv a7a8q e8f7"); worker.send("bestmove a7a8q ponder e8f7");
+  const result = await resultPromise;
+  assert.deepEqual(result.analyses.map((analysis) => analysis.variation), [["O-O"], ["exd6", "Kf7"], ["a8=Q+", "Kf7"]]);
+  adapter.dispose();
+});
+
+test("alternative lines use requested MultiPV count while primary searches remain MultiPV 1", async () => {
+  globalThis.Worker = MockWorker;
+  globalThis.window = { setTimeout, clearTimeout };
+  const adapter = new StockfishUciAdapter(() => {});
+  adapter.start();
+  const worker = MockWorker.instance;
+  worker.send("uciok"); worker.send("readyok");
+  const resultPromise = adapter.reviewSequence([{ fen: new Chess().fen(), goCommand: "go nodes 5000", multiPv: 3 }], () => {});
+  assert.ok(worker.sent.includes("setoption name MultiPV value 3"));
+  worker.send("info depth 8 multipv 2 score cp 10 nodes 300 time 2 pv d2d4 d7d5");
+  worker.send("info depth 8 multipv 1 score cp 20 nodes 300 time 2 pv e2e4 e7e5");
+  worker.send("bestmove e2e4 ponder e7e5");
+  const result = await resultPromise;
+  assert.deepEqual(result.analyses[0].alternatives.map((line) => line.bestMoveSan), ["e4", "d4"]);
+  adapter.dispose();
 });
 
 test("validates every beginner lesson setup sequence and category", () => {
@@ -308,13 +460,14 @@ test("playback navigation clamps to the first and final positions", () => {
   assert.equal(nextReviewPly(3, 6, 1), 4);
 });
 
-test("keyboard playback shortcuts map correctly and are ignored while typing", () => {
+test("keyboard playback shortcuts map correctly and are ignored while typing or navigating tabs", () => {
   assert.equal(getPlaybackAction("ArrowLeft", false), "previous");
   assert.equal(getPlaybackAction("ArrowRight", false), "next");
   assert.equal(getPlaybackAction("Home", false), "start");
   assert.equal(getPlaybackAction("End", false), "end");
   assert.equal(getPlaybackAction(" ", false), "toggle");
   for (const key of ["ArrowLeft", "ArrowRight", "Home", "End", " "]) assert.equal(getPlaybackAction(key, true), null);
+  for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"]) assert.equal(getPlaybackAction(key, false, true), null);
   assert.equal(getPlaybackAction("x", false), null);
 });
 

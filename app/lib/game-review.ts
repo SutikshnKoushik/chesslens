@@ -1,5 +1,6 @@
 import { Chess, type Move } from "chess.js";
 import type { EngineEvaluation } from "./stockfish";
+import type { ReviewProfileId, SearchBudget } from "./analysis-profiles";
 
 export type MoveClassification = "Best" | "Good" | "Inaccuracy" | "Mistake" | "Blunder";
 export type ReviewThresholds = {
@@ -31,6 +32,24 @@ export type ReviewMove = {
   classification: MoveClassification;
   mateNote: string | null;
   variation: string[];
+  deepAnalysis: CriticalMoveAnalysis | null;
+};
+
+export type CriticalMoveAnalysis = {
+  bestEvaluation: EngineEvaluation | null;
+  bestMoveUci: string | null;
+  bestMoveSan: string | null;
+  bestVariation: string[];
+  playedEvaluation: EngineEvaluation | null;
+  playedVariation: string[];
+  opponentEvaluation: EngineEvaluation | null;
+  opponentBestMoveSan: string | null;
+  opponentVariation: string[];
+  bestNodes: number | null;
+  bestTimeMs: number | null;
+  centipawnLoss: number | null;
+  classification: MoveClassification | null;
+  mateNote: string | null;
 };
 
 export type ReviewReport = {
@@ -42,6 +61,9 @@ export type ReviewReport = {
   counts: Record<MoveClassification, number>;
   depth: number;
   thresholds: ReviewThresholds;
+  profileId?: ReviewProfileId;
+  scanBudget?: SearchBudget;
+  criticalBudget?: SearchBudget;
 };
 
 export function getInitialFen(game: Chess) {
@@ -114,6 +136,9 @@ export function createReviewReport(args: {
   analyses: Array<{ evaluation: EngineEvaluation | null; bestMove: string | null; bestMoveSan: string | null; variation: string[] }>;
   depth: number;
   thresholds?: ReviewThresholds;
+  profileId?: ReviewProfileId;
+  scanBudget?: SearchBudget;
+  criticalBudget?: SearchBudget;
 }): ReviewReport {
   const { sourcePgn, initialFen, history, analyses, depth } = args;
   const thresholds = args.thresholds ?? { ...DEFAULT_REVIEW_THRESHOLDS };
@@ -147,8 +172,58 @@ export function createReviewReport(args: {
       classification,
       mateNote: isCheckmate ? "This move checkmates according to the chess position; centipawn loss is not calculated." : mateTransition?.note ?? null,
       variation: before.variation,
+      deepAnalysis: null,
     };
   });
 
-  return { sourcePgn, initialFen, positions, positionEvaluations, moves, counts, depth, thresholds };
+  return { sourcePgn, initialFen, positions, positionEvaluations, moves, counts, depth, thresholds, profileId: args.profileId, scanBudget: args.scanBudget, criticalBudget: args.criticalBudget };
+}
+
+export function findCriticalReviewMovePlies(history: Move[], report: ReviewReport) {
+  return history.flatMap((move, index) => {
+    const reviewed = report.moves[index];
+    const tactical = move.san.includes("+") || move.san.includes("#") || move.san.includes("x") || Boolean(move.promotion);
+    const suspicious = reviewed.classification === "Inaccuracy" || reviewed.classification === "Mistake" || reviewed.classification === "Blunder" || reviewed.mateNote !== null;
+    return tactical || suspicious ? [reviewed.ply] : [];
+  });
+}
+
+export function applyCriticalMoveAnalyses(report: ReviewReport, results: Record<number, CriticalMoveAnalysis>): ReviewReport {
+  const moves = report.moves.map((move) => {
+    const deep = results[move.ply];
+    if (!deep) return move;
+    return {
+      ...move,
+      bestMoveSan: deep.bestMoveSan ?? move.bestMoveSan,
+      bestMoveUci: deep.bestMoveUci ?? move.bestMoveUci,
+      centipawnLoss: deep.classification === null ? move.centipawnLoss : deep.centipawnLoss,
+      mateNote: deep.classification === null ? move.mateNote : deep.mateNote,
+      classification: deep.classification ?? move.classification,
+      variation: deep.bestVariation.length ? deep.bestVariation : move.variation,
+      deepAnalysis: deep,
+    };
+  });
+  const counts: Record<MoveClassification, number> = { Best: 0, Good: 0, Inaccuracy: 0, Mistake: 0, Blunder: 0 };
+  moves.forEach((move) => { counts[move.classification] += 1; });
+  return { ...report, moves, counts };
+}
+
+export function classifyCriticalOutcome(args: {
+  bestEvaluation: EngineEvaluation | null;
+  playedEvaluation: EngineEvaluation | null;
+  bestMoveMatchesPlayed: boolean;
+  mover: "w" | "b";
+  thresholds?: ReviewThresholds;
+}) {
+  if (args.bestMoveMatchesPlayed) return { classification: "Best" as const, centipawnLoss: 0, mateNote: null };
+  const thresholds = args.thresholds ?? { ...DEFAULT_REVIEW_THRESHOLDS };
+  if (!args.bestEvaluation || !args.playedEvaluation) return { classification: null, centipawnLoss: null, mateNote: null };
+  const mate = classifyMateTransition(args.bestEvaluation, args.playedEvaluation, args.mover);
+  if (mate) return { classification: mate.classification, centipawnLoss: null, mateNote: mate.note };
+  const centipawnLoss = calculateCentipawnLoss(args.bestEvaluation, args.playedEvaluation, args.mover);
+  return {
+    classification: centipawnLoss === null ? "Good" as const : classifyCentipawnLoss(centipawnLoss, thresholds),
+    centipawnLoss,
+    mateNote: null,
+  };
 }

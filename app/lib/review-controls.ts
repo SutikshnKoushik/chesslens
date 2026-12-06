@@ -48,8 +48,8 @@ export function buildVerifiedReviewLine(fen: string, variation: string[]) {
   return { legalMoves, positions };
 }
 
-export function getPlaybackAction(key: string, isTyping: boolean): PlaybackAction | null {
-  if (isTyping) return null;
+export function getPlaybackAction(key: string, isTyping: boolean, isTabNavigation = false): PlaybackAction | null {
+  if (isTyping || isTabNavigation) return null;
   if (key === "ArrowLeft") return "previous";
   if (key === "ArrowRight") return "next";
   if (key === "Home") return "start";

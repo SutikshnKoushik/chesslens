@@ -5,9 +5,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Chess, type Square } from "chess.js";
 import { CoachPanel, type CoachPanelStatus } from "./components/CoachPanel";
 import { ReviewCoachPanel } from "./components/ReviewCoachPanel";
+import { WorkspaceTabPanel, WorkspaceTabs } from "./components/WorkspaceTabs";
 import { assessCandidateMove, completeCoachLesson, EMPTY_COACH_PROGRESS, engineExplanationService, lessonToExercise, loadCoachProgress, nextHintIndex, proposeCoachMove, reviewMoveToExercise, saveCoachProgress, type CoachCandidateMove, type CoachExercise, type CoachProgress } from "./lib/coach";
 import { COACH_LESSONS, type CoachLesson } from "./lib/coach-lessons";
-import { createPositionSequence, createReviewReport, DEFAULT_REVIEW_DEPTH, DEFAULT_REVIEW_THRESHOLDS, getInitialFen, replayToPly, type MoveClassification, type ReviewReport, type ReviewThresholds } from "./lib/game-review";
+import { applyCriticalMoveAnalyses, classifyCriticalOutcome, createPositionSequence, createReviewReport, DEFAULT_REVIEW_DEPTH, DEFAULT_REVIEW_THRESHOLDS, findCriticalReviewMovePlies, getInitialFen, replayToPly, type CriticalMoveAnalysis, type MoveClassification, type ReviewReport, type ReviewThresholds } from "./lib/game-review";
+import { DEFAULT_REVIEW_PROFILE, resolveSearchBudget, REVIEW_PROFILES, toGoCommand, type ReviewProfileId } from "./lib/analysis-profiles";
 import { StockfishUciAdapter, type EngineAnalysis, type EngineSnapshot } from "./lib/stockfish";
 import { buildVerifiedReviewLine, calculateChessLensAccuracy, clampReviewPly, createImportedGameContext, filterReviewMoves, getPlaybackAction, getReviewKeyMoments, getSideMoveStatistics, nextReviewPly, scheduleReviewPlaybackStep, setImportedPlayerSide, type ImportedGameContext, type ReviewMoveFilter, type ReviewPlayerSide } from "./lib/review-controls";
 import { generateReviewExplanation } from "./lib/review-narration";
@@ -95,6 +97,8 @@ export default function HomePage() {
   const engineRef = useRef<StockfishUciAdapter | null>(null);
   const speechControllerRef = useRef<ReviewSpeechController | null>(null);
   const reviewRunIdRef = useRef(0);
+  const benchmarkRunIdRef = useRef(0);
+  const reviewAlternativeRunIdRef = useRef(0);
   const coachRunIdRef = useRef(0);
   const importRef = useRef<HTMLTextAreaElement>(null);
   const [, setRevision] = useState(0);
@@ -103,18 +107,24 @@ export default function HomePage() {
   const [pgnInput, setPgnInput] = useState("");
   const [showImport, setShowImport] = useState(false);
   const [notice, setNotice] = useState("Select a piece, then choose a highlighted square.");
-  const [activeTab, setActiveTab] = useState<"moves" | "learn">("moves");
+  const [activeTab, setActiveTab] = useState<"moves" | "engine" | "coach-notes">("moves");
+  const [reviewWorkspaceTab, setReviewWorkspaceTab] = useState<"coach" | "moves" | "engine" | "statistics">("coach");
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("board");
   const [engineEnabled, setEngineEnabled] = useState(true);
   const [engineRequest, setEngineRequest] = useState(0);
-  const [engine, setEngine] = useState<EngineSnapshot>({ status: "loading", analysis: null, error: null });
+  const [engine, setEngine] = useState<EngineSnapshot>({ status: "loading", analysis: null, error: null, profile: "lite", loadingProgress: null });
   const [review, setReview] = useState<ReviewReport | null>(null);
   const [reviewStatus, setReviewStatus] = useState<ReviewUiStatus>("idle");
-  const [reviewProgress, setReviewProgress] = useState({ completed: 0, total: 0 });
+  const [reviewProgress, setReviewProgress] = useState({ phase: "scan" as "scan" | "critical", completed: 0, total: 0 });
   const [reviewError, setReviewError] = useState<string | null>(null);
+  const [benchmarkStatus, setBenchmarkStatus] = useState<"idle" | "running" | "complete" | "cancelled" | "error">("idle");
+  const [benchmarkResult, setBenchmarkResult] = useState<{ nodes: number; timeMs: number; nodesPerSecond: number } | null>(null);
   const [reviewSelectedPly, setReviewSelectedPly] = useState<number | null>(null);
   const [reviewStage, setReviewStage] = useState<ReviewStage>("highlights");
-  const [reviewDepth, setReviewDepth] = useState(DEFAULT_REVIEW_DEPTH);
+  const [reviewProfileId, setReviewProfileId] = useState<ReviewProfileId>(DEFAULT_REVIEW_PROFILE);
+  const [reviewScanBudget, setReviewScanBudget] = useState(REVIEW_PROFILES[0].scanBudget);
+  const [reviewAlternatives, setReviewAlternatives] = useState<EngineAnalysis["alternatives"]>([]);
+  const [reviewAlternativeStatus, setReviewAlternativeStatus] = useState<"idle" | "running" | "complete" | "cancelled" | "error">("idle");
   const [reviewPlaying, setReviewPlaying] = useState(false);
   const [reviewSpeed, setReviewSpeed] = useState(1);
   const [reviewMoveFilter, setReviewMoveFilter] = useState<ReviewMoveFilter>("both-sides");
@@ -220,7 +230,7 @@ export default function HomePage() {
       adapter.stop();
       return;
     }
-    adapter.start();
+    adapter.start("lite");
     const timeout = window.setTimeout(() => adapter.analyze(fen), 220);
     return () => window.clearTimeout(timeout);
   }, [fen, engineEnabled, engineRequest, workspaceView]);
@@ -253,7 +263,8 @@ export default function HomePage() {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target;
       const isTyping = target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest("input, textarea, select, [contenteditable='true']")));
-      const action = getPlaybackAction(event.key, isTyping);
+      const isTabNavigation = target instanceof HTMLElement && Boolean(target.closest("[role='tablist']"));
+      const action = getPlaybackAction(event.key, isTyping, isTabNavigation);
       if (!action || workspaceView !== "review" || !review || sidePromptOpen) return;
       if (action === "toggle") {
         event.preventDefault();
@@ -404,7 +415,7 @@ export default function HomePage() {
     setSpeechStatus("idle");
     setReview(null);
     setReviewSelectedPly(null);
-    setReviewProgress({ completed: 0, total: 0 });
+    setReviewProgress({ phase: "scan", completed: 0, total: 0 });
     setReviewStatus("idle");
     setReviewError(null);
   }
@@ -431,35 +442,100 @@ export default function HomePage() {
     setReviewSelectedPly(null);
     setReviewError(null);
     setReviewStatus("running");
-    setReviewProgress({ completed: 0, total: positions.length });
+    const selectedProfile = REVIEW_PROFILES.find((item) => item.id === reviewProfileId) ?? REVIEW_PROFILES[0];
+    const budgets = resolveSearchBudget(selectedProfile, reviewScanBudget);
+    setReviewProgress({ phase: "scan", completed: 0, total: positions.length });
     try {
       const adapter = engineRef.current;
       if (!adapter) throw new Error("The Stockfish worker is not ready yet.");
-      const result = await adapter.reviewPositions(positions, reviewDepth, (completed, total) => {
-        if (reviewRunIdRef.current === runId) setReviewProgress({ completed, total });
+      adapter.start(selectedProfile.engine);
+      const scanResult = await adapter.reviewSequence(positions.map((fen) => ({ fen, goCommand: toGoCommand(budgets.scan) })), (completed, total) => {
+        if (reviewRunIdRef.current === runId) setReviewProgress({ phase: "scan", completed, total });
       });
-      if (reviewRunIdRef.current !== runId || !result) return;
-      if (result.status === "cancelled") {
+      if (reviewRunIdRef.current !== runId) return;
+      if (scanResult.status === "cancelled") {
         setReviewStatus("cancelled");
         return;
       }
-      if (result.status === "error") {
+      if (scanResult.status === "error") {
         setReviewStatus("error");
-        setReviewError(result.error ?? "Stockfish could not complete the review.");
+        setReviewError(scanResult.error ?? "Stockfish could not complete the quick scan.");
         return;
       }
-      const analyses: EngineAnalysis[] = result.analyses.map((item, index) => item ?? {
-        fen: positions[index], depth: reviewDepth, evaluation: null,
-        bestMove: null, bestMoveSan: null, from: null, to: null, variation: [],
+      const analyses: EngineAnalysis[] = scanResult.analyses.map((item, index) => item ?? {
+        fen: positions[index], depth: 0, evaluation: null,
+        bestMove: null, bestMoveSan: null, from: null, to: null, variation: [], nodes: null, timeMs: null,
       });
-      const report = createReviewReport({
+      let report = createReviewReport({
         sourcePgn,
         initialFen,
         history: gameHistory,
         analyses,
-        depth: reviewDepth,
+        depth: Math.max(0, ...analyses.map((analysis) => analysis.depth)),
         thresholds: { ...reviewThresholds },
+        profileId: selectedProfile.id,
+        scanBudget: budgets.scan,
+        criticalBudget: budgets.critical,
       });
+      const criticalPlies = findCriticalReviewMovePlies(gameHistory, report);
+      const criticalRequests = criticalPlies.flatMap((ply) => {
+        const move = gameHistory[ply - 1];
+        const reviewed = report.moves[ply - 1];
+        return [
+          { fen: reviewed.beforeFen, goCommand: toGoCommand(budgets.critical) },
+          { fen: reviewed.beforeFen, goCommand: `${toGoCommand(budgets.critical)} searchmoves ${move.lan}` },
+          { fen: reviewed.afterFen, goCommand: toGoCommand(budgets.critical) },
+        ];
+      });
+      if (criticalRequests.length > 0) {
+        setReviewProgress({ phase: "critical", completed: 0, total: criticalRequests.length });
+        const criticalResult = await adapter.reviewSequence(criticalRequests, (completed, total) => {
+          if (reviewRunIdRef.current === runId) setReviewProgress({ phase: "critical", completed, total });
+        });
+        if (reviewRunIdRef.current !== runId) return;
+        if (criticalResult.status === "cancelled") {
+          setReviewStatus("cancelled");
+          return;
+        }
+        if (criticalResult.status === "error") {
+          setReviewStatus("error");
+          setReviewError(criticalResult.error ?? "Stockfish could not complete critical-move analysis.");
+          return;
+        }
+        const critical: Record<number, CriticalMoveAnalysis> = {};
+        criticalPlies.forEach((ply, index) => {
+          const move = gameHistory[ply - 1];
+          const best = criticalResult.analyses[index * 3];
+          const forced = criticalResult.analyses[index * 3 + 1];
+          const opponent = criticalResult.analyses[index * 3 + 2];
+          const forcedIsLegalRoot = forced?.bestMove === move.lan;
+          const outcome = classifyCriticalOutcome({
+            bestEvaluation: best?.evaluation ?? null,
+            playedEvaluation: forcedIsLegalRoot ? forced?.evaluation ?? null : null,
+            bestMoveMatchesPlayed: best?.bestMove === move.lan,
+            mover: move.color,
+            thresholds: reviewThresholds,
+          });
+          critical[ply] = {
+            bestEvaluation: best?.evaluation ?? null,
+            bestMoveUci: best?.bestMove ?? null,
+            bestMoveSan: best?.bestMoveSan ?? null,
+            bestVariation: best?.variation ?? [],
+            playedEvaluation: forcedIsLegalRoot ? forced?.evaluation ?? null : null,
+            playedVariation: forcedIsLegalRoot ? forced?.variation ?? [] : [],
+            opponentEvaluation: opponent?.evaluation ?? null,
+            opponentBestMoveSan: opponent?.bestMoveSan ?? null,
+            opponentVariation: opponent?.variation ?? [],
+            bestNodes: best?.nodes ?? null,
+            bestTimeMs: best?.timeMs ?? null,
+            centipawnLoss: outcome.centipawnLoss,
+            classification: outcome.classification,
+            mateNote: outcome.mateNote,
+          };
+        });
+        report = applyCriticalMoveAnalyses(report, critical);
+      }
+      if (reviewRunIdRef.current !== runId) return;
       setReview(report);
       setReviewStage("highlights");
       setReviewDemoPositions([]);
@@ -487,12 +563,75 @@ export default function HomePage() {
     setReviewStatus("cancelled");
   }
 
+  async function benchmarkSelectedEngine() {
+    if (reviewStatus === "running" || benchmarkStatus === "running") return;
+    const profile = REVIEW_PROFILES.find((item) => item.id === reviewProfileId) ?? REVIEW_PROFILES[0];
+    const runId = ++benchmarkRunIdRef.current;
+    setBenchmarkResult(null);
+    setBenchmarkStatus("running");
+    try {
+      const adapter = engineRef.current;
+      if (!adapter) throw new Error("The Stockfish worker is not available.");
+      adapter.start(profile.engine);
+      const result = await adapter.reviewSequence([{ fen: new Chess().fen(), goCommand: "go movetime 1200" }], () => {});
+      if (benchmarkRunIdRef.current !== runId) return;
+      if (result.status !== "complete") {
+        setBenchmarkStatus(result.status === "cancelled" ? "cancelled" : "error");
+        return;
+      }
+      const analysis = result.analyses[0];
+      if (!analysis?.nodes || !analysis.timeMs) throw new Error("Stockfish did not return enough timing data for this benchmark.");
+      setBenchmarkResult({ nodes: analysis.nodes, timeMs: analysis.timeMs, nodesPerSecond: Math.round(analysis.nodes * 1000 / analysis.timeMs) });
+      setBenchmarkStatus("complete");
+    } catch {
+      if (benchmarkRunIdRef.current === runId) setBenchmarkStatus("error");
+    }
+  }
+
+  function cancelBenchmark() {
+    benchmarkRunIdRef.current += 1;
+    engineRef.current?.cancelReview();
+    setBenchmarkStatus("cancelled");
+  }
+
+  async function loadReviewAlternatives() {
+    if (!selectedReviewMove || reviewStatus === "running" || benchmarkStatus === "running") return;
+    const runId = ++reviewAlternativeRunIdRef.current;
+    const profile = REVIEW_PROFILES.find((item) => item.id === reviewProfileId) ?? REVIEW_PROFILES[0];
+    const { critical } = resolveSearchBudget(profile, reviewScanBudget);
+    setReviewAlternatives([]);
+    setReviewAlternativeStatus("running");
+    try {
+      const adapter = engineRef.current;
+      if (!adapter) throw new Error("Stockfish is not available.");
+      adapter.start(profile.engine);
+      const result = await adapter.reviewSequence([{ fen: selectedReviewMove.beforeFen, goCommand: toGoCommand(critical), multiPv: 3 }], () => {});
+      if (reviewAlternativeRunIdRef.current !== runId) return;
+      if (result.status === "cancelled") { setReviewAlternativeStatus("cancelled"); return; }
+      if (result.status !== "complete") { setReviewAlternativeStatus("error"); return; }
+      setReviewAlternatives(result.analyses[0]?.alternatives ?? []);
+      setReviewAlternativeStatus("complete");
+    } catch {
+      if (reviewAlternativeRunIdRef.current === runId) setReviewAlternativeStatus("error");
+    }
+  }
+
+  function cancelReviewAlternatives() {
+    reviewAlternativeRunIdRef.current += 1;
+    engineRef.current?.cancelReview();
+    setReviewAlternativeStatus("cancelled");
+  }
+
   function jumpToReviewPly(ply: number, stopPlayback = true, guidedPosition = reviewStage === "guided") {
     if (!review) return;
     const boundedPly = clampReviewPly(ply, review.moves.length);
     if (stopPlayback) setReviewPlaying(false);
     speechControllerRef.current?.stop();
     setSpeechStatus("idle");
+    reviewAlternativeRunIdRef.current += 1;
+    if (reviewAlternativeStatus === "running") engineRef.current?.cancelReview();
+    setReviewAlternatives([]);
+    setReviewAlternativeStatus("idle");
     const replay = new Chess(review.initialFen);
     review.moves.slice(0, boundedPly).forEach((move) => replay.move(move.san));
     gameRef.current = replay;
@@ -895,6 +1034,8 @@ export default function HomePage() {
 
   function switchWorkspaceView(view: WorkspaceView) {
     if (view !== "review" && reviewStatus === "running") cancelGameReview();
+    if (view !== "review" && benchmarkStatus === "running") cancelBenchmark();
+    if (view !== "review" && reviewAlternativeStatus === "running") cancelReviewAlternatives();
     if (view !== "coach" && coachStatus === "running") cancelCoachAnalysis();
     if (view !== "review") {
       setReviewPlaying(false);
@@ -1061,7 +1202,9 @@ export default function HomePage() {
           <div className="topbar-right"><span className="status-dot" /> Local game <span className="version-pill">v0.4</span></div>
         </header>
 
-        <div className={`workspace-grid ${workspaceView === "review" ? `review-workspace ${reviewStage === "guided" ? "review-guided" : "review-highlights"}` : workspaceView === "coach" ? "coach-workspace" : ""}`}>
+        {(workspaceView === "review" || workspaceView === "board") && <WorkspaceTabs id="game-review-mode" label="Game review view" value={workspaceView === "board" ? "analysis" : reviewStage} onChange={(tab) => { if (tab === "analysis") switchWorkspaceView("board"); else { switchWorkspaceView("review"); changeReviewStage(tab); } }} tabs={[{ id: "highlights", label: "Highlights" }, { id: "guided", label: "Guided Review" }, { id: "analysis", label: "Analysis" }]} />}
+
+        <div id="game-review-mode-panel" role={workspaceView === "coach" ? undefined : "tabpanel"} aria-labelledby={workspaceView === "coach" ? undefined : `game-review-mode-tab-${workspaceView === "board" ? "analysis" : reviewStage}`} tabIndex={workspaceView === "coach" ? undefined : 0} className={`workspace-grid ${workspaceView === "review" ? `review-workspace ${reviewStage === "guided" ? "review-guided" : "review-highlights"}` : workspaceView === "coach" ? "coach-workspace" : ""}`}>
           <section className="board-column">
             <div className="board-heading"><div><span className="eyebrow">{workspaceView === "coach" ? "COACH POSITION" : workspaceView === "review" && reviewStage === "guided" ? reviewDemoPositions.length ? "SUGGESTED LINE DEMO" : "POSITION BEFORE MOVE" : "LIVE POSITION"}</span><h2>{status}</h2></div><span className="turn-indicator">{game.turn() === "w" ? "WHITE" : "BLACK"}</span></div>
             <div className="board-frame">
@@ -1130,6 +1273,11 @@ export default function HomePage() {
               <label className="review-board-progress"><span>MOVE {reviewSelectedPly ?? 0} / {review.moves.length}</span><input aria-label="Game move progress" type="range" min="0" max={review.moves.length} step="1" value={reviewSelectedPly ?? 0} onChange={(event) => jumpToReviewPly(Number(event.target.value))} /></label>
             </section>}
 
+            {workspaceView === "review" && reviewStage === "guided" && review && <section className="review-board-timeline" aria-label="Game move timeline">
+              <div className="review-section-heading"><strong>Game timeline</strong><span>{reviewSelectedPly ?? 0} / {review.moves.length} plies</span></div>
+              <div className="review-guided-move-list"><button className={reviewSelectedPly === null ? "active" : ""} onClick={() => jumpToReviewPly(0)}><span>START</span><strong>Initial position</strong></button>{guidedVisibleMoves.map((move) => <button key={move.ply} className={reviewSelectedPly === move.ply ? "active" : ""} aria-current={reviewSelectedPly === move.ply ? "step" : undefined} onClick={() => openGuidedMove(move.ply)}><span>{Math.ceil(move.ply / 2)}{move.color === "w" ? "." : "..."}</span><strong>{move.san}</strong><em className={`classification-pill ${move.classification.toLowerCase()}`}>{move.classification}</em></button>)}</div>
+            </section>}
+
             {promotionMove && <div className="promotion-picker"><strong>Promote pawn to</strong>{(["q", "r", "b", "n"] as PromotionChoice[]).map((choice) => <button key={choice} onClick={() => makeMove(promotionMove.from, promotionMove.to, choice)}>{pieceGlyph[`${game.turn()}${choice}`]}<small>{({q:"Queen",r:"Rook",b:"Bishop",n:"Knight"})[choice]}</small></button>)}<button className="cancel-promotion" onClick={() => setPromotionMove(null)}>Cancel</button></div>}
 
             <div className="board-toolbar">
@@ -1142,18 +1290,20 @@ export default function HomePage() {
             <div className="notice-line"><span className="notice-icon">i</span>{notice}</div>
           </section>
 
-          <aside className="right-column">
+          <aside className={`right-column ${workspaceView === "review" && reviewStage === "guided" ? `review-tab-${reviewWorkspaceTab}` : workspaceView === "board" ? `analysis-tab-${activeTab}` : ""}`}>
             {workspaceView === "board" ? <>
             <section className="panel position-panel">
               <div className="panel-title"><div><span className="eyebrow">POSITION TOOLS</span><h3>Game workspace</h3></div><span className="live-chip">● LIVE</span></div>
-              <div className="panel-tabs"><button className={activeTab === "moves" ? "selected-tab" : ""} onClick={() => setActiveTab("moves")}>Move list</button><button className={activeTab === "learn" ? "selected-tab" : ""} onClick={() => setActiveTab("learn")}>Coach notes</button></div>
+              <WorkspaceTabs id="analysis-workspace" label="Analysis workspace" value={activeTab} onChange={setActiveTab} tabs={[{ id: "moves", label: "Move List" }, { id: "engine", label: "Engine" }, { id: "coach-notes", label: "Coach Notes" }]} />
+              <WorkspaceTabPanel id="analysis-workspace" tabId={activeTab}>
               {activeTab === "moves" ? <div className="move-list-wrap">
                 <button className="move-start" onClick={() => jumpToMove(0)}><span>Starting position</span><small>0</small></button>
                 {moveList.length === 0 ? <div className="empty-state"><span>♟</span><strong>Your game starts here</strong><p>Make a move on the board. Your notation will appear in this panel.</p></div> : <div className="move-list">{moveList.map((pair) => <div className="move-row" key={pair.number}><span className="move-number">{pair.number}.</span><button onClick={() => jumpToMove((pair.number - 1) * 2 + 1)}>{pair.white}</button>{pair.black && <button onClick={() => jumpToMove((pair.number - 1) * 2 + 2)}>{pair.black}</button>}</div>)}</div>}
               </div> : <div className="coach-notes"><div className="coach-icon">✦</div><strong>Think before you move</strong><p>Before choosing a move, pause and ask yourself:</p><ol><li>Is my king safe?</li><li>What is my opponent threatening?</li><li>Can I give check or capture something?</li><li>Will my move leave a piece undefended?</li></ol><div className="coach-footnote">The personal AI coach will turn these questions into interactive lessons in a later milestone.</div></div>}
+              </WorkspaceTabPanel>
             </section>
 
-            <section className="panel engine-panel">
+            {activeTab === "engine" && <section className="panel engine-panel">
               <div className="panel-title"><div><span className="eyebrow">ENGINE ANALYSIS</span><h3>Stockfish 19</h3></div><span className={`engine-state ${engine.status}`}><span />{engineStatusText[engine.status]}</span></div>
               <div className="engine-content">
                 <div className="engine-controls">
@@ -1166,19 +1316,20 @@ export default function HomePage() {
                 <div className="engine-detail variation-detail"><span>Principal variation</span><p>{variationText || "Waiting for analysis…"}</p></div>
                 <small className="engine-footnote">Lite single-threaded WASM · Analysis runs in your browser</small>
               </div>
-            </section>
+            </section>}
 
             <section className="tip-card"><div className="tip-icon">✧</div><div><span className="eyebrow">BEGINNER REMINDER</span><strong>Don't memorise moves. Understand the position.</strong><p>At your current stage, spotting threats and keeping pieces safe will help more than memorising opening lines.</p><Link href="/?view=coach">Start your first lesson <span>→</span></Link></div></section>
             </> : workspaceView === "review" ? <>
-              <nav className="review-stage-switcher" aria-label="Game review stage"><button className={reviewStage === "highlights" ? "selected" : ""} onClick={() => changeReviewStage("highlights")}>01 · Game Highlights</button><button className={reviewStage === "guided" ? "selected" : ""} onClick={() => changeReviewStage("guided")}>02 · Guided Review</button></nav>
+              {reviewStage === "guided" && <WorkspaceTabs id="review-workspace" label="Guided review workspace" value={reviewWorkspaceTab} onChange={setReviewWorkspaceTab} tabs={[{ id: "coach", label: "Coach" }, { id: "moves", label: "Moves" }, { id: "engine", label: "Engine" }, { id: "statistics", label: "Statistics" }]} />}
               {reviewStage === "highlights" ? <section className="panel review-report-panel">
                 <div className="panel-title"><div><span className="eyebrow">GAME HIGHLIGHTS</span><h3>Review summary</h3></div><span className={`engine-state ${reviewStatus === "running" ? "analyzing" : reviewStatus === "error" ? "error" : "ready"}`}><span />{reviewStatus === "running" ? "Analyzing" : reviewStatus === "complete" ? "Complete" : reviewStatus === "error" ? "Unavailable" : reviewStatus === "cancelled" ? "Cancelled" : "Ready"}</span></div>
-                <div className="review-actions"><button className="action-button" onClick={analyzeGameReview} disabled={history.length === 0 || reviewStatus === "running"}>{review ? "Re-analyze game" : "Analyze game"}</button>{reviewStatus === "running" && <button className="engine-stop-button" onClick={cancelGameReview}>Cancel analysis</button>}<label className="review-depth-control"><span>Depth</span><select value={reviewDepth} onChange={(event) => setReviewDepth(Number(event.target.value))}><option value="6">6 · fast</option><option value="8">8 · standard</option><option value="10">10 · detailed</option><option value="12">12 · slower</option></select></label></div>
-                {reviewStatus === "running" && <div className="review-progress"><progress value={reviewProgress.completed} max={Math.max(1, reviewProgress.total)} /><span>Analyzing positions {reviewProgress.completed}/{reviewProgress.total} · depth {reviewDepth}</span></div>}
+                <div className="review-actions"><button className="action-button" onClick={analyzeGameReview} disabled={history.length === 0 || reviewStatus === "running" || benchmarkStatus === "running"}>{review ? "Re-analyze game" : "Analyze game"}</button>{reviewStatus === "running" && <button className="engine-stop-button" onClick={cancelGameReview}>Cancel analysis</button>}<label className="review-depth-control"><span>Analysis profile</span><select value={reviewProfileId} disabled={reviewStatus === "running" || benchmarkStatus === "running"} onChange={(event) => { const next = REVIEW_PROFILES.find((item) => item.id === event.target.value); if (next) { setReviewProfileId(next.id); setReviewScanBudget(next.scanBudget); setBenchmarkStatus("idle"); setBenchmarkResult(null); } }}>{REVIEW_PROFILES.map((profile) => <option key={profile.id} value={profile.id}>{profile.label}</option>)}</select></label><label className="review-depth-control"><span>Pass A budget · {REVIEW_PROFILES.find((item) => item.id === reviewProfileId)?.budgetKind === "time" ? "ms" : "nodes"}</span><input type="number" min="1" step={REVIEW_PROFILES.find((item) => item.id === reviewProfileId)?.budgetKind === "time" ? "100" : "10000"} value={reviewScanBudget} disabled={reviewStatus === "running" || benchmarkStatus === "running"} onChange={(event) => setReviewScanBudget(Math.max(1, Number(event.target.value) || 1))} /></label></div>
+                <div className="review-benchmark"><button className="coach-secondary-action" onClick={benchmarkSelectedEngine} disabled={reviewStatus === "running" || benchmarkStatus === "running"}>Benchmark selected engine · 1.2 s</button>{benchmarkStatus === "running" && <><span>{engine.profile === "full" && engine.status === "loading" ? `Loading Full Single · ${Math.round((engine.loadingProgress ?? 0) * 100)}%` : "Benchmark running…"}</span><button className="engine-stop-button" onClick={cancelBenchmark}>Cancel</button></>}{benchmarkResult && <span role="status">{benchmarkResult.nodesPerSecond.toLocaleString()} nodes/s · {benchmarkResult.nodes.toLocaleString()} nodes in {benchmarkResult.timeMs} ms</span>}{benchmarkStatus === "error" && <span role="alert">Benchmark unavailable for this profile.</span>}{benchmarkStatus === "cancelled" && <span role="status">Benchmark cancelled.</span>}</div>
+                {reviewStatus === "running" && <div className="review-progress"><progress value={reviewProgress.completed} max={Math.max(1, reviewProgress.total)} /><span>{engine.status === "loading" && engine.profile === "full" ? `Loading Full Single · ${Math.round((engine.loadingProgress ?? 0) * 100)}%` : reviewProgress.phase === "scan" ? `Pass A · scanning positions ${reviewProgress.completed}/${reviewProgress.total}` : `Pass B · critical-move searches ${reviewProgress.completed}/${reviewProgress.total}`}</span></div>}
                 {reviewError && <p className="engine-error" role="alert">{reviewError}</p>}
                 {review && <>
                   <div className="review-player-match"><div className={importedGameContext?.playerSide === "white" ? "your-color" : ""}><span>WHITE</span><strong>{reviewHeaders.white}</strong>{importedGameContext?.playerSide === "white" && <em>YOU</em>}</div><b>VS</b><div className={importedGameContext?.playerSide === "black" ? "your-color" : ""}><span>BLACK</span><strong>{reviewHeaders.black}</strong>{importedGameContext?.playerSide === "black" && <em>YOU</em>}</div></div>
-                  <div className="review-total"><strong>{review.moves.length}</strong><span>moves analyzed</span><small>Depth {review.depth} · {review.positionEvaluations.filter(Boolean).length}/{review.positions.length} positions returned engine data</small></div>
+                  <div className="review-total"><strong>{review.moves.length}</strong><span>moves analyzed</span><small>{review.profileId ?? "Quick"} · scan depth up to {review.depth} · {review.positionEvaluations.filter(Boolean).length}/{review.positions.length} positions returned engine data · deeper checks on {review.moves.filter((move) => move.deepAnalysis).length} critical plies</small></div>
                   {importedGameContext && <label className="review-perspective-control"><span>Your side in this game</span><select value={importedGameContext.playerSide ?? "both"} onChange={(event) => setReviewPerspective(event.target.value as ReviewPlayerSide)}><option value="white">White</option><option value="black">Black</option><option value="both">Review both sides</option></select></label>}
                   <div className="review-filter-controls" role="group" aria-label="Filter reviewed moves"><button className={reviewMoveFilter === "my-moves" ? "selected" : ""} disabled={!importedGameContext?.playerSide || importedGameContext.playerSide === "both"} onClick={() => changeReviewMoveFilter("my-moves")}>My Moves</button><button className={reviewMoveFilter === "both-sides" ? "selected" : ""} onClick={() => changeReviewMoveFilter("both-sides")}>Both Sides</button></div>
                   <div className="review-highlights-grid"><div className="review-accuracy-card"><span>CHESSLENS ACCURACY ESTIMATE</span><strong>{reviewAccuracy?.value === null ? "—" : `${reviewAccuracy?.value}%`}</strong><small>{reviewAccuracy?.scoredMoves ?? 0}/{review.moves.length} moves with both position scores</small><details><summary>How this estimate works</summary><p>Original ChessLens estimate: average move-class points (Best 100, Good 90, Inaccuracy 70, Mistake 40, Blunder 0), using the selected review thresholds. It is a descriptive heuristic, not Stockfish's score or a universal accuracy formula.</p></details></div><div className="review-focus-card"><strong>{reviewMoveFilter === "my-moves" && selectedPlayerStatistics ? "Your move statistics" : "Review statistics"}</strong><span>{reviewMoveFilter === "my-moves" && selectedPlayerStatistics ? `${selectedPlayerStatistics.total} moves · ${selectedPlayerStatistics.counts.Mistake} mistakes · ${selectedPlayerStatistics.counts.Blunder} blunders` : `${visibleReviewMoves.length} moves in this view · White-perspective evaluations`}</span><span>{reviewMoveFilter === "my-moves" && selectedPlayerStatistics ? `${selectedPlayerStatistics.missedOpportunities} missed opportunities where Stockfish preferred another move` : "Opponent moves remain accessible in Both Sides."}</span></div></div>
@@ -1227,6 +1378,21 @@ export default function HomePage() {
                   <div className="review-section-heading"><strong>Move list</strong><span>{guidedVisibleMoves.length} plies</span></div>
                   <div className="review-filter-controls review-color-filters" role="group" aria-label="Review side filter"><button className={guidedSideFilter === "white" ? "selected" : ""} onClick={() => setGuidedSideFilter("white")}>White</button><button className={guidedSideFilter === "black" ? "selected" : ""} onClick={() => setGuidedSideFilter("black")}>Black</button><button className={guidedSideFilter === "both" ? "selected" : ""} onClick={() => setGuidedSideFilter("both")}>Both</button></div>
                   <div className="review-guided-move-list"><button className={reviewSelectedPly === null ? "active" : ""} onClick={() => jumpToReviewPly(0)}><span>START</span><strong>Initial position</strong></button>{guidedVisibleMoves.map((move) => <button key={move.ply} className={reviewSelectedPly === move.ply ? "active" : ""} aria-current={reviewSelectedPly === move.ply ? "step" : undefined} onClick={() => openGuidedMove(move.ply)}><span>{Math.ceil(move.ply / 2)}{move.color === "w" ? "." : "..."}</span><strong>{move.san}</strong><em className={`classification-pill ${move.classification.toLowerCase()}`}>{move.classification}</em></button>)}</div>
+                </section>
+                <section className="review-analysis-data panel">
+                  <div className="panel-title"><div><span className="eyebrow">STOCKFISH 19</span><h3>Position analysis</h3></div><span className={`engine-state ${engine.status}`}><span />{engineStatusText[engine.status]}</span></div>
+                  {selectedReviewMove ? <div className="review-detail-content"><div className="review-detail-grid"><div><span>Played move</span><strong>{selectedReviewMove.san}</strong></div><div><span>Best move · same root</span><strong>{selectedReviewMove.deepAnalysis?.bestMoveSan ?? selectedReviewMove.bestMoveSan ?? "Unavailable"}</strong></div><div><span>Quick before score</span><strong>{reviewEvaluationText(selectedReviewMove.beforeEvaluation)}</strong></div><div><span>Quick after score</span><strong>{reviewEvaluationText(selectedReviewMove.afterEvaluation)}</strong></div><div><span>Classification</span><strong>{selectedReviewMove.classification}{selectedReviewMove.centipawnLoss === null ? " · mate / unavailable" : ` · ${selectedReviewMove.centipawnLoss} cp mover loss`}</strong></div><div><span>Evaluation perspective</span><strong>White; loss is mover-relative</strong></div></div>{selectedReviewMove.deepAnalysis && <><div className="review-pv-line"><span>Best move continuation</span><p>{selectedReviewMove.deepAnalysis.bestVariation.join(" ") || "No legal line returned"}</p></div><div className="review-pv-line"><span>Forced played move and consequence</span><p>{selectedReviewMove.deepAnalysis.playedVariation.join(" ") || "Forced-move search did not return a verified line"}</p></div><div className="review-pv-line"><span>Opponent's strongest reply</span><p>{selectedReviewMove.deepAnalysis.opponentVariation.join(" ") || "No legal reply line returned"}</p></div><small className="engine-footnote">Observed search: {selectedReviewMove.deepAnalysis.bestNodes?.toLocaleString() ?? "—"} nodes / {selectedReviewMove.deepAnalysis.bestTimeMs ?? "—"} ms{selectedReviewMove.deepAnalysis.bestNodes && selectedReviewMove.deepAnalysis.bestTimeMs ? ` · ${Math.round(selectedReviewMove.deepAnalysis.bestNodes * 1000 / selectedReviewMove.deepAnalysis.bestTimeMs).toLocaleString()} nodes/s` : ""}. Search speed is per position, not a device-wide benchmark.</small></>}</div> : <div className="review-empty">Select a move to see its engine analysis.</div>}
+                </section>
+                <section className="review-alternatives panel">
+                  <div className="panel-title"><div><span className="eyebrow">ON DEMAND · MULTIPV 3</span><h3>Alternative engine lines</h3></div></div>
+                  <div className="review-alternative-controls"><button className="coach-secondary-action" onClick={loadReviewAlternatives} disabled={!selectedReviewMove || reviewAlternativeStatus === "running" || reviewStatus === "running"}>{reviewAlternativeStatus === "running" ? engine.profile === "full" && engine.status === "loading" ? `Loading Full Single · ${Math.round((engine.loadingProgress ?? 0) * 100)}%` : "Searching…" : "Find alternatives"}</button>{reviewAlternativeStatus === "running" && <button className="engine-stop-button" onClick={cancelReviewAlternatives}>Cancel</button>}{reviewAlternativeStatus === "error" && <span role="alert">Stockfish could not return alternatives.</span>}{reviewAlternativeStatus === "cancelled" && <span role="status">Search cancelled.</span>}</div>
+                  {reviewAlternatives?.map((line) => <div className="review-pv-line" key={`${line.multipv}-${line.bestMove}`}><span>Line {line.multipv} · {line.evaluation?.kind === "mate" ? `Mate ${line.evaluation.value}` : line.evaluation ? `${(line.evaluation.value / 100).toFixed(2)} pawns · White perspective` : "Score unavailable"}</span><p>{line.variation.join(" ") || "No legal line returned"}</p></div>)}
+                  {reviewAlternativeStatus === "complete" && !reviewAlternatives?.length && <p className="review-empty">No additional legal engine lines were returned.</p>}
+                </section>
+                <section className="review-statistics-data panel">
+                  <div className="panel-title"><div><span className="eyebrow">GAME REVIEW</span><h3>Move statistics</h3></div></div>
+                  <div className="review-counts">{(["Best", "Good", "Inaccuracy", "Mistake", "Blunder"] as MoveClassification[]).map((label) => <div className={`review-count ${label.toLowerCase()}`} key={label}><strong>{visibleReviewCounts[label]}</strong><span>{label}</span></div>)}</div>
+                  <div className="review-stat-summary"><strong>{visibleReviewMoves.length} moves in selected filter</strong><span>Evaluation values are shown from White's perspective. Mate results remain separate from centipawn scores.</span></div>
                 </section>
               </>}
             </> : <CoachPanel

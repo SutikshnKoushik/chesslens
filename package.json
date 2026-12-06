@@ -5,7 +5,9 @@
   "description": "A chess analysis and learning platform built one milestone at a time.",
   "scripts": {
     "dev": "next dev",
+    "predev": "npm run copy:engine",
     "build": "next build",
+    "prebuild": "npm run copy:engine",
     "start": "next start",
     "test": "node scripts/run-tests.mjs",
     "typecheck": "tsc --noEmit",
