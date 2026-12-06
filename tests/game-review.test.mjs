@@ -24,6 +24,9 @@ import {
   toMoverPerspective,
 } from "../.test-build/game-review.js";
 import { StockfishUciAdapter, normalizeUciEvaluation } from "../.test-build/stockfish.js";
+import { buildVerifiedReviewLine, calculateChessLensAccuracy, clampReviewPly, createImportedGameContext, filterReviewMoves, getPlaybackAction, getReviewKeyMoments, getSideMoveStatistics, nextReviewPly, scheduleReviewPlaybackStep, setImportedPlayerSide } from "../.test-build/review-controls.js";
+import { generateReviewExplanation, generateReviewNarration } from "../.test-build/review-narration.js";
+import { deduplicateSpeechVoices, getSpeechSynthesisPort, getSpeechVoiceKey, ReviewSpeechController } from "../.test-build/review-speech.js";
 
 afterEach(() => {
   delete globalThis.Worker;
@@ -284,4 +287,169 @@ test("engine explanation uses only a legal move and returned principal variation
   });
   assert.match(explanation, /moves the pawn to e4/);
   assert.match(explanation, /e4 e5 Nf3/);
+});
+
+function sampleReviewedMove({ san, color, beforeFen, bestMoveSan, bestMoveUci, classification }) {
+  const position = new Chess(beforeFen);
+  const played = position.move(san);
+  return {
+    ply: 1, color, san, beforeFen, afterFen: position.fen(), bestMoveSan, bestMoveUci,
+    beforeEvaluation: { kind: "cp", value: 30 }, afterEvaluation: { kind: "cp", value: 5 },
+    centipawnLoss: 25, classification, mateNote: null, variation: [bestMoveSan, "d7-d5"].filter(Boolean),
+    playedUci: played.lan,
+  };
+}
+
+test("playback navigation clamps to the first and final positions", () => {
+  assert.equal(clampReviewPly(-4, 6), 0);
+  assert.equal(clampReviewPly(9, 6), 6);
+  assert.equal(nextReviewPly(0, 6, -1), 0);
+  assert.equal(nextReviewPly(6, 6, 1), 6);
+  assert.equal(nextReviewPly(3, 6, 1), 4);
+});
+
+test("keyboard playback shortcuts map correctly and are ignored while typing", () => {
+  assert.equal(getPlaybackAction("ArrowLeft", false), "previous");
+  assert.equal(getPlaybackAction("ArrowRight", false), "next");
+  assert.equal(getPlaybackAction("Home", false), "start");
+  assert.equal(getPlaybackAction("End", false), "end");
+  assert.equal(getPlaybackAction(" ", false), "toggle");
+  for (const key of ["ArrowLeft", "ArrowRight", "Home", "End", " "]) assert.equal(getPlaybackAction(key, true), null);
+  assert.equal(getPlaybackAction("x", false), null);
+});
+
+test("playback timer cleanup cancels its scheduled next ply", () => {
+  let callback;
+  let cancelled = false;
+  let called = false;
+  const timers = {
+    setTimeout: (fn) => { callback = fn; return 7; },
+    clearTimeout: (id) => { assert.equal(id, 7); cancelled = true; },
+  };
+  const cleanup = scheduleReviewPlaybackStep(() => { called = true; }, 500, timers);
+  cleanup();
+  if (!cancelled) callback();
+  assert.equal(cancelled, true);
+  assert.equal(called, false);
+});
+
+test("PGN side selection is associated with an imported non-empty game", () => {
+  assert.equal(createImportedGameContext(""), null);
+  assert.equal(createImportedGameContext("[Event \"Empty\"]\n\n*"), null);
+  const context = createImportedGameContext("[Event \"Training\"]\n\n1. e4 e5 *");
+  assert.deepEqual(context, { sourcePgn: "[Event \"Training\"]\n\n1. e4 e5 *", playerSide: null });
+  assert.equal(setImportedPlayerSide(context, "white").playerSide, "white");
+  assert.equal(setImportedPlayerSide(context, "black").playerSide, "black");
+  assert.equal(setImportedPlayerSide(context, "both").playerSide, "both");
+});
+
+test("review move filters and side statistics keep own and opponent records distinct", () => {
+  const initial = new Chess();
+  const white = sampleReviewedMove({ san: "e4", color: "w", beforeFen: initial.fen(), bestMoveSan: "d4", bestMoveUci: "d2d4", classification: "Mistake" });
+  const afterE4 = new Chess(initial.fen());
+  afterE4.move("e4");
+  const black = sampleReviewedMove({ san: "e5", color: "b", beforeFen: afterE4.fen(), bestMoveSan: "d5", bestMoveUci: "d7d5", classification: "Blunder" });
+  const moves = [white, black];
+  assert.deepEqual(filterReviewMoves(moves, "white", "my-moves").map((move) => move.san), ["e4"]);
+  assert.deepEqual(filterReviewMoves(moves, "black", "my-moves").map((move) => move.san), ["e5"]);
+  assert.equal(filterReviewMoves(moves, "white", "both-sides").length, 2);
+  assert.equal(filterReviewMoves(moves, "both", "my-moves").length, 2);
+  assert.deepEqual(getSideMoveStatistics(moves, "white"), { total: 1, missedOpportunities: 1, counts: { Best: 0, Good: 0, Inaccuracy: 0, Mistake: 1, Blunder: 0 } });
+  assert.equal(getSideMoveStatistics(moves, "black").counts.Blunder, 1);
+});
+
+test("spoken review explanation uses played move facts, score movement, engine alternative and legal PV", () => {
+  const initial = new Chess();
+  const move = sampleReviewedMove({ san: "e4", color: "w", beforeFen: initial.fen(), bestMoveSan: "d4", bestMoveUci: "d2d4", classification: "Inaccuracy" });
+  move.variation = ["d4", "d5", "Nf3"];
+  const narration = generateReviewNarration(move);
+  assert.match(narration, /White played e4/);
+  assert.match(narration, /25 centipawns toward Black/);
+  assert.match(narration, /25 centipawns lost from the mover's perspective/);
+  assert.match(narration, /Strongest Stockfish alternative: White played d4/);
+  assert.match(narration, /Verified engine continuation: d4, d5, Nf3/);
+  assert.match(narration, /Strategic inference:/);
+  const mateNarration = generateReviewNarration({ ...move, beforeEvaluation: { kind: "mate", value: 3 }, afterEvaluation: { kind: "cp", value: 100 } });
+  assert.match(mateNarration, /Mate scores are not converted to centipawns/);
+  assert.doesNotMatch(mateNarration, /centipawns toward/);
+});
+
+test("review explanation verifies material, checks and legal PV while declining unsupported strategic claims", () => {
+  const game = new Chess();
+  game.move("e4");
+  game.move("d5");
+  const beforeFen = game.fen();
+  const move = sampleReviewedMove({ san: "exd5", color: "w", beforeFen, bestMoveSan: "Nf3", bestMoveUci: "g1f3", classification: "Good" });
+  move.variation = ["Nf3", "Nf6", "Bc4", "e6", "O-O"];
+  const explanation = generateReviewExplanation(move);
+  assert.equal(explanation.playedMove.capturedPiece, "pawn");
+  assert.equal(explanation.playedMove.capturedSquare, "d5");
+  assert.deepEqual(explanation.legalVariation, ["Nf3", "Nf6", "Bc4", "e6", "O-O"]);
+  assert.match(explanation.engineFacts.join(" "), /Verified material change: White captured a pawn on d5/);
+  assert.match(explanation.strategicInference, /do not establish why the engine prefers/);
+  assert.doesNotMatch(explanation.extendedText, /piece is hanging/);
+  const truncated = buildVerifiedReviewLine(beforeFen, ["Nf3", "Nf6", "not-a-legal-move", "Bc4"]);
+  assert.deepEqual(truncated.legalMoves, ["Nf3", "Nf6"]);
+  assert.equal(truncated.positions.length, truncated.legalMoves.length + 1);
+});
+
+test("engine score language stays White-relative while centipawn loss follows Black's perspective", () => {
+  const game = new Chess();
+  game.move("e4");
+  const move = sampleReviewedMove({ san: "e5", color: "b", beforeFen: game.fen(), bestMoveSan: "d5", bestMoveUci: "d7d5", classification: "Mistake" });
+  move.beforeEvaluation = { kind: "cp", value: 30 };
+  move.afterEvaluation = { kind: "cp", value: 80 };
+  move.centipawnLoss = 50;
+  const explanation = generateReviewExplanation(move);
+  assert.match(explanation.engineFacts.join(" "), /White-perspective score changed from \+0.30 pawns for White to \+0.80 pawns for White \(50 centipawns toward White\)/);
+  assert.match(explanation.engineFacts.join(" "), /50 centipawns lost from the mover's perspective/);
+});
+
+test("ChessLens accuracy estimate documents its category weights and key moments prioritize errors", () => {
+  const game = new Chess();
+  const base = game.fen();
+  const moves = ["Best", "Good", "Inaccuracy", "Mistake", "Blunder"].map((classification) => sampleReviewedMove({
+    san: "e4", color: "w", beforeFen: base, bestMoveSan: "d4", bestMoveUci: "d2d4", classification,
+  }));
+  assert.deepEqual(calculateChessLensAccuracy(moves), { value: 60, scoredMoves: 5, totalMoves: 5 });
+  assert.deepEqual(getReviewKeyMoments(moves, 2).map((move) => move.classification), ["Blunder", "Mistake"]);
+  assert.equal(calculateChessLensAccuracy([{ ...moves[0], beforeEvaluation: null }]).value, null);
+  assert.deepEqual(calculateChessLensAccuracy([{ ...moves[0], beforeEvaluation: { kind: "mate", value: 3 }, afterEvaluation: { kind: "mate", value: 2 }, centipawnLoss: null }]), { value: null, scoredMoves: 0, totalMoves: 1 });
+});
+
+test("speech controller cancels prior speech and supports explicit pause, resume, stop and unavailable fallback", () => {
+  class FakeUtterance {
+    constructor(text) { this.text = text; this.rate = 1; this.voice = null; }
+  }
+  const synthesis = {
+    utterances: [], cancellations: 0, pauses: 0, resumes: 0,
+    speak(utterance) { this.utterances.push(utterance); },
+    cancel() { this.cancellations += 1; },
+    pause() { this.pauses += 1; },
+    resume() { this.resumes += 1; },
+  };
+  const controller = new ReviewSpeechController(synthesis, (text) => new FakeUtterance(text));
+  let staleSpeechErrors = 0;
+  controller.speak("first move", { onError: () => { staleSpeechErrors += 1; } });
+  controller.speak("second move", { rate: 1.25 });
+  assert.equal(synthesis.cancellations, 2);
+  assert.equal(synthesis.utterances.at(-1).text, "second move");
+  assert.equal(synthesis.utterances.at(-1).rate, 1.25);
+  synthesis.utterances[0].onerror?.();
+  assert.equal(staleSpeechErrors, 0);
+  assert.equal(controller.pause(), true);
+  assert.equal(controller.resume(), true);
+  controller.stop();
+  assert.equal(synthesis.pauses, 1);
+  assert.equal(synthesis.resumes, 1);
+  assert.equal(synthesis.cancellations, 3);
+  assert.equal(getSpeechSynthesisPort(undefined), null);
+  const voices = [
+    { voiceURI: "voice-a", name: "English", lang: "en-US" },
+    { voiceURI: "voice-a", name: "English duplicate", lang: "en-US" },
+    { voiceURI: "", name: "Local Voice", lang: "en-GB" },
+    { voiceURI: "", name: "Local Voice", lang: "en-GB" },
+  ];
+  assert.equal(deduplicateSpeechVoices(voices).length, 2);
+  assert.equal(getSpeechVoiceKey(voices[2]), "Local Voice:en-GB");
 });

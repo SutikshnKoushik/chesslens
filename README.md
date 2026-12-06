@@ -14,6 +14,9 @@ ChessLens is an analysis-first chess platform with a teaching system built into 
 - Coach reminder panel to establish the think-before-you-move habit.
 - Browser-based Stockfish evaluation, principal variation and best-move arrow.
 - Full-game review with an evaluation graph, move classifications and clickable position history.
+- Review playback with move stepping, speed controls, a progress slider and keyboard navigation.
+- PGN player-side selection with own-move filters and side-specific mistake and missed-alternative statistics.
+- ChessLens Coach narration based on verified played-move facts, Stockfish evaluations and legal principal variations, with browser speech controls and a text transcript.
 - White-perspective centipawn loss, separate mate-score handling, progress and cancellation.
 - Six beginner lesson categories: Fundamentals, Tactics, Calculation, Opening Principles, Strategy and Endgames.
 - Interactive candidate move checks, progressive hints and engine-sourced solution lines.
@@ -65,6 +68,7 @@ README.md
 - The game is kept in a `Chess` instance; undo, PGN replay and imports use the library's state-aware operations.
 - Stockfish.js 19.0.1 lite single-threaded WASM runs in a browser Worker through a reusable TypeScript UCI adapter. Current-position analysis, White-perspective evaluation, SAN principal variations, a best-move arrow and engine controls are included.
 - Live board analysis, game review and coach checks share one adapter and serialize searches through the same worker.
+- Review narration generation is separate from the browser SpeechSynthesis controller; chess facts and PV moves are verified with `chess.js` before narration.
 - Lesson setup sequences and positions are validated by `chess.js`; candidate move acceptance compares the played continuation with the engine reference.
 - The default coach explanation provider describes only facts derived from a legal first move and the returned principal variation. An explanation-service interface is available for a future AI provider, but v0.4 requires no API key.
 - Teaching explanations must be grounded in engine variations or curated lesson content. The language model should not invent legal moves or evaluations.
@@ -87,13 +91,16 @@ The Stockfish 19.0.1 lite single-threaded JavaScript and WASM files are copied f
 
 Review uses the centipawn loss from a move's mover perspective. The default, editable cutoffs are **Best ≤10 cp**, **Good ≤50 cp**, **Inaccuracy ≤100 cp**, **Mistake ≤200 cp**, and **Blunder >200 cp**. These are heuristics, not universal labels: they depend on Stockfish 19 lite's depth-8 search, may change with search settings, and do not measure practical difficulty or human intent. Mate scores are handled as outcome transitions and never converted to centipawns. When either position lacks a comparable centipawn score, no centipawn loss is reported.
 
+Game Highlights includes an original ChessLens accuracy estimate: each move with comparable centipawn scores earns 100/90/70/40/0 points for Best/Good/Inaccuracy/Mistake/Blunder, and the report shows their rounded average plus the number of included moves. Mate-only and unscored positions are excluded. This is a transparent category-weighted summary, not a Stockfish metric and not a reproduction of another site's scoring formula. Game Review defaults to depth 8 for modest hardware; the Highlights view allows depth 6, 8, 10, or 12 and searches positions sequentially through the shared worker.
+
 ## Known limitations
 
 - PGN loading works for a single game and uses the parser defaults from `chess.js`.
-- Live analysis uses depth 16; full-game review defaults to depth 8 and evaluates each recorded position sequentially to limit laptop load.
+- Live analysis uses depth 16; full-game review defaults to depth 8 and evaluates each recorded position sequentially to limit laptop load. The Guided Review presents White-relative evaluation facts, mover-relative loss, legal replayable PV moves and verified board facts; when these facts do not establish an explanation, Coach says the engine prefers its alternative without guessing why.
 - Coach move checks also use depth 8. Other legal moves within 40 cp of the engine reference are accepted; this fixed tolerance is a lightweight heuristic, not a guarantee of strategic equivalence. Mate scores are compared by outcome and never converted to cp.
 - Lessons are curated starter exercises, one per category. Local progress is stored only in this browser and does not sync across devices.
 - Coach explanations describe the verified engine line and its legal move facts; they do not provide free-form strategic narration in this release.
 - The move labels are engine heuristics, not a measure of player intent or the difficulty of finding a move.
 - Games and review reports are not persisted. Refreshing the page starts a fresh game, while coach counters remain local.
+- The imported game's selected player side is kept with that game in the current browser session; it is not persisted after refresh. Speech availability and voices depend on the browser and installed system voices.
 - This is a starter milestone, not a finished Chess.com replacement.
